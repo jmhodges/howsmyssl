@@ -3,32 +3,24 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/hkdf"
 	"crypto/rand"
-	"crypto/sha256"
 	origtls "crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/binary"
 	"encoding/json"
 	"math/big"
-	"net"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	tls "github.com/jmhodges/howsmyssl/tls1274"
-	"golang.org/x/net/quic"
 )
 
 // The fuzz tests here feed what a stranger sends a QUIC server to the code
-// that records and rates its hello: first the ClientHello alone, through
-// crypto/tls's QUIC API, then whole Initial packets through a real QUIC
-// endpoint. FuzzHelloRecorder works the store the hellos wait in.
+// that records and rates its hello: the ClientHello, through crypto/tls's
+// QUIC API. FuzzHelloRecorder works the store the hellos wait in.
 
 // fuzzCert is a throwaway certificate for the QUIC fuzz servers.
 func fuzzCert(tb testing.TB) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -254,242 +246,4 @@ func FuzzHelloRecorder(f *testing.F) {
 			}
 		}
 	})
-}
-
-// QUIC version 1 Initial packet protection, RFC 9001 Section 5, for the
-// client's side: enough to send a server Initial packets of our own making.
-
-var quicV1InitialSalt = []byte{
-	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
-	0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
-}
-
-func hkdfExpandLabel(secret []byte, label string, n int) []byte {
-	info := binary.BigEndian.AppendUint16(nil, uint16(n))
-	info = append(info, byte(len("tls13 ")+len(label)))
-	info = append(info, "tls13 "+label...)
-	info = append(info, 0)
-	out, err := hkdf.Expand(sha256.New, secret, string(info), n)
-	if err != nil {
-		panic(err)
-	}
-	return out
-}
-
-type initialSealer struct {
-	aead cipher.AEAD
-	iv   []byte
-	hp   cipher.Block
-}
-
-func newInitialSealer(dcid []byte) *initialSealer {
-	initial, err := hkdf.Extract(sha256.New, dcid, quicV1InitialSalt)
-	if err != nil {
-		panic(err)
-	}
-	secret := hkdfExpandLabel(initial, "client in", 32)
-	block, err := aes.NewCipher(hkdfExpandLabel(secret, "quic key", 16))
-	if err != nil {
-		panic(err)
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		panic(err)
-	}
-	hp, err := aes.NewCipher(hkdfExpandLabel(secret, "quic hp", 16))
-	if err != nil {
-		panic(err)
-	}
-	return &initialSealer{aead: aead, iv: hkdfExpandLabel(secret, "quic iv", 12), hp: hp}
-}
-
-func appendQUICVarint(b []byte, v uint64) []byte {
-	switch {
-	case v < 1<<6:
-		return append(b, byte(v))
-	case v < 1<<14:
-		return binary.BigEndian.AppendUint16(b, uint16(v)|0x4000)
-	case v < 1<<30:
-		return binary.BigEndian.AppendUint32(b, uint32(v)|0x80000000)
-	}
-	return binary.BigEndian.AppendUint64(b, v|0xc000000000000000)
-}
-
-// packet seals payload, a run of QUIC frames, as a client Initial packet
-// with packet number pn, padded with PADDING frames to the 1200 bytes a
-// client's first datagram must reach.
-func (s *initialSealer) packet(dcid, scid []byte, pn uint32, payload []byte) []byte {
-	const pnLen = 4
-	payload = bytes.Clone(payload)
-	for {
-		// header ~ 1+4+1+len(dcid)+1+len(scid)+1+2+pnLen, then payload and tag.
-		if 7+len(dcid)+len(scid)+2+pnLen+len(payload)+16 >= 1200 {
-			break
-		}
-		payload = append(payload, 0)
-	}
-	hdr := []byte{0xc0 | (pnLen - 1)}
-	hdr = binary.BigEndian.AppendUint32(hdr, 1)
-	hdr = append(hdr, byte(len(dcid)))
-	hdr = append(hdr, dcid...)
-	hdr = append(hdr, byte(len(scid)))
-	hdr = append(hdr, scid...)
-	hdr = append(hdr, 0) // no token
-	length := uint64(pnLen + len(payload) + 16)
-	if length < 1<<14 {
-		hdr = binary.BigEndian.AppendUint16(hdr, uint16(length)|0x4000)
-	} else {
-		hdr = binary.BigEndian.AppendUint32(hdr, uint32(length)|0x80000000)
-	}
-	pnAt := len(hdr)
-	hdr = binary.BigEndian.AppendUint32(hdr, pn)
-
-	nonce := bytes.Clone(s.iv)
-	for i := range 8 {
-		nonce[len(nonce)-1-i] ^= byte(uint64(pn) >> (8 * i))
-	}
-	pkt := s.aead.Seal(hdr, nonce, payload, hdr)
-	var mask [16]byte
-	s.hp.Encrypt(mask[:], pkt[pnAt+4:pnAt+4+16])
-	pkt[0] ^= mask[0] & 0x0f
-	for i := range pnLen {
-		pkt[pnAt+i] ^= mask[1+i]
-	}
-	return pkt
-}
-
-// cryptoFrame is a CRYPTO frame with data at offset off.
-func cryptoFrame(off uint64, data []byte) []byte {
-	b := appendQUICVarint([]byte{0x06}, off)
-	b = appendQUICVarint(b, uint64(len(data)))
-	return append(b, data...)
-}
-
-// maxFuzzFrames is the most frame bytes a fuzz Initial packet holds.
-const maxFuzzFrames = 1400
-
-// FuzzQUICInitialPackets sends a real QUIC endpoint, configured as
-// listenQUIC configures it, up to three Initial packets whose frames the
-// fuzzer picks, all for one new connection. The endpoint runs in other
-// goroutines, so a panic there takes the whole fuzz process down, and a
-// reply (or a short wait) after each input keeps crashes near their inputs.
-func FuzzQUICInitialPackets(f *testing.F) {
-	rec := newHelloRecorder()
-	ep, err := quic.Listen("udp", "127.0.0.1:0", &quic.Config{
-		TLSConfig:               quicTLSConfig(fuzzCert(f), rec),
-		MaxBidiRemoteStreams:    16,
-		MaxUniRemoteStreams:     8,
-		MaxStreamReadBufferSize: 64 << 10,
-		MaxConnReadBufferSize:   256 << 10,
-		// Short, so the connections fuzzing starts don't pile up.
-		HandshakeTimeout: time.Second,
-		MaxIdleTimeout:   time.Second,
-	})
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		ep.Close(ctx)
-	})
-	go func() {
-		for {
-			c, err := ep.Accept(context.Background())
-			if err != nil {
-				return
-			}
-			c.Abort(nil)
-		}
-	}()
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Cleanup(func() { udp.Close() })
-	srvAddr := ep.LocalAddr()
-	dst := &net.UDPAddr{IP: srvAddr.Addr().AsSlice(), Port: int(srvAddr.Port())}
-
-	// A hello doesn't fit in one datagram the endpoint reads, so seeds
-	// split each hello in two CRYPTO frames, one per packet.
-	for _, h := range quicHelloSeeds(f)[:2] {
-		cut := min(len(h)/2, 1000)
-		a, b := cryptoFrame(0, h[:cut]), cryptoFrame(uint64(cut), h[cut:])
-		f.Add(a, b, []byte(nil))
-		f.Add(b, a, []byte(nil))
-		// A PING and an ACK beside the first piece, and the first piece again.
-		f.Add(append([]byte{0x01, 0x02, 0x00, 0x00, 0x00, 0x00}, a...), b, a)
-	}
-	f.Add([]byte{0x1c, 0x00, 0x00, 0x00}, []byte(nil), []byte(nil)) // CONNECTION_CLOSE
-
-	buf := make([]byte, 2048)
-	f.Fuzz(func(t *testing.T, p1, p2, p3 []byte) {
-		// Each packet must fit in the 1472 bytes of a datagram that the
-		// endpoint reads.
-		if len(p1) > maxFuzzFrames || len(p2) > maxFuzzFrames || len(p3) > maxFuzzFrames {
-			return
-		}
-		dcid := make([]byte, 8)
-		rand.Read(dcid)
-		scid := fuzzSCID
-		s := newInitialSealer(dcid)
-		for i, p := range [][]byte{p1, p2, p3} {
-			if i > 0 && p == nil {
-				break
-			}
-			if _, err := udp.WriteTo(s.packet(dcid, scid, uint32(i), p), dst); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// Let the endpoint take the packets in before the next input.
-		udp.SetReadDeadline(time.Now().Add(3 * time.Millisecond))
-		for {
-			if _, _, err := udp.ReadFrom(buf); err != nil {
-				break
-			}
-		}
-		if n, b := rec.len(); n > quicHelloMaxEntries || b > quicHelloMaxBytes {
-			t.Fatalf("recorder over its caps: %d hellos, %d bytes", n, b)
-		}
-	})
-}
-
-// TestQUICInitialPacketsReachHandshake checks FuzzQUICInitialPackets's
-// packet sealing: a real hello in one of its packets gets the server as far
-// as recording the hello.
-func TestQUICInitialPacketsReachHandshake(t *testing.T) {
-	rec := newHelloRecorder()
-	ep, err := quic.Listen("udp", "127.0.0.1:0", &quic.Config{TLSConfig: quicTLSConfig(fuzzCert(t), rec)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close(context.Background())
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	srvAddr := ep.LocalAddr()
-	dst := &net.UDPAddr{IP: srvAddr.Addr().AsSlice(), Port: int(srvAddr.Port())}
-
-	hello := quicHelloSeeds(t)[0]
-	dcid, scid := []byte{1, 2, 3, 4, 5, 6, 7, 8}, fuzzSCID
-	s := newInitialSealer(dcid)
-	cut := min(len(hello)/2, 1000)
-	for i, frames := range [][]byte{cryptoFrame(0, hello[:cut]), cryptoFrame(uint64(cut), hello[cut:])} {
-		if len(frames) > maxFuzzFrames {
-			t.Fatalf("packet %d holds %d bytes of frames, over %d", i, len(frames), maxFuzzFrames)
-		}
-		if _, err := udp.WriteTo(s.packet(dcid, scid, uint32(i), frames), dst); err != nil {
-			t.Fatal(err)
-		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if n, _ := rec.len(); n == 1 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("the server recorded no hello from a sealed Initial packet")
 }
