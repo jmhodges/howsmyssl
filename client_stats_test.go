@@ -4,15 +4,22 @@ import (
 	"bytes"
 	"context"
 	stdtls "crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"expvar"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -45,7 +52,8 @@ var statIDRegexp = regexp.MustCompile(`^(0x[0-9a-f]{4})?$`)
 
 // newTestClientStats returns a clientStats and a func that gives the lines
 // written so far. The func fails the test if a line has a key outside of
-// statKeys, or an id that isn't exactly one 16-bit id or empty.
+// statKeys, an id that isn't exactly one 16-bit id or empty, or a number that
+// the floors don't allow.
 func newTestClientStats(t *testing.T) (*clientStats, func() []statLine) {
 	t.Helper()
 	rh := newRecordHandler()
@@ -72,6 +80,15 @@ func newTestClientStats(t *testing.T) (*clientStats, func() []statLine) {
 			}
 			if !statIDRegexp.MatchString(l.id) {
 				t.Errorf("id: want one 16-bit id as hex or nothing, got %q", l.id)
+			}
+			if l.count < statsCountFloor || l.count%statsCountFloor != 0 {
+				t.Errorf("count: want a multiple of %d and no less, got %v", statsCountFloor, l)
+			}
+			if l.total < statsWindowFloor || l.total%statsCountFloor != 0 {
+				t.Errorf("total: want a multiple of %d and at least %d, got %v", statsCountFloor, statsWindowFloor, l)
+			}
+			if l.count > l.total {
+				t.Errorf("count: want at most the total, got %v", l)
 			}
 			out = append(out, l)
 		}
@@ -142,7 +159,15 @@ func useClientStats(t *testing.T, cs *clientStats) {
 	t.Cleanup(func() { reportStats = old })
 }
 
-func statsGet(t *testing.T, c *http.Client, url string, header http.Header) {
+// observeN counts n reports of st with the rating r.
+func observeN(cs *clientStats, n int, st tls.ConnectionState, r rating) {
+	for range n {
+		cs.observe(st, r)
+	}
+}
+
+// statsGet makes one request and returns the body of the answer.
+func statsGet(t *testing.T, c *http.Client, url string, header http.Header) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -158,9 +183,24 @@ func statsGet(t *testing.T, c *http.Client, url string, header http.Header) {
 		t.Fatalf("Do: %s", err)
 	}
 	defer resp.Body.Close()
-	if _, err := io.ReadAll(resp.Body); err != nil {
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
 		t.Fatalf("ReadAll: %s", err)
 	}
+	return body
+}
+
+// statsGetRating asks the API for a report and returns the rating in it.
+func statsGetRating(t *testing.T, c *http.Client, url string) rating {
+	t.Helper()
+	var report struct {
+		Rating rating `json:"rating"`
+	}
+	body := statsGet(t, c, url, nil)
+	if err := json.Unmarshal(body, &report); err != nil || report.Rating == "" {
+		t.Fatalf("want a report with a rating from %s, got err %v and body %s", url, err, body)
+	}
+	return report.Rating
 }
 
 // The counting is off unless asked for: the flag's default is zero, the
@@ -195,35 +235,102 @@ func TestClientStatsOffByDefault(t *testing.T) {
 	cs.close()
 }
 
+// The flag's value decides what the server starts with: zero is no counter at
+// all, a negative interval or one under the minimum is an error that stops
+// startup, and anything from the minimum up is a running counter.
+func TestStartClientStats(t *testing.T) {
+	if minClientStatsInterval < time.Minute {
+		t.Errorf("minClientStatsInterval: want at least a minute, got %s", minClientStatsInterval)
+	}
+	rh := newRecordHandler()
+	logger := slog.New(rh).WithGroup("clientStats")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cs, err := startClientStats(ctx, 0, logger)
+	if err != nil {
+		t.Errorf("interval 0: want no error, got %s", err)
+	}
+	if cs != nil {
+		t.Errorf("interval 0: want no counter, got %v", cs)
+	}
+
+	for _, interval := range []time.Duration{
+		-time.Hour, -1,
+		1, time.Millisecond, time.Second, minClientStatsInterval - 1,
+	} {
+		cs, err := startClientStats(ctx, interval, logger)
+		if cs != nil {
+			t.Errorf("interval %s: want no counter, got one", interval)
+		}
+		if err == nil {
+			t.Errorf("interval %s: want an error, got none", interval)
+			continue
+		}
+		if !strings.Contains(err.Error(), "clientStatsInterval") || !strings.Contains(err.Error(), interval.String()) {
+			t.Errorf("interval %s: want an error that names the flag and the value, got %q", interval, err)
+		}
+		if !strings.Contains(err.Error(), minClientStatsInterval.String()) {
+			t.Errorf("interval %s: want an error that gives the minimum, %s, got %q", interval, minClientStatsInterval, err)
+		}
+	}
+
+	for _, interval := range []time.Duration{minClientStatsInterval, time.Hour} {
+		cs, err := startClientStats(ctx, interval, logger)
+		if err != nil || cs == nil {
+			t.Errorf("interval %s: want a counter and no error, got %v and %v", interval, cs, err)
+		}
+	}
+	if got := rh.all(); len(got) != 0 {
+		t.Errorf("want nothing written by starting, got %v", got)
+	}
+}
+
 // Real handshakes through the real mux are counted by what the client
-// offered, once per report built: the page, the API, and the API's answer to
-// a blocked origin all build one.
+// offered and by the rating its own report got, once per report built: the
+// page, the API, and the API's answer to a blocked origin all build one.
 func TestClientStatsCountsRealHandshakes(t *testing.T) {
 	cs, lines := newTestClientStats(t)
 	useClientStats(t, cs)
+	origClock := ratingClock
+	t.Cleanup(func() { ratingClock = origClock })
+	ratingClock = func() time.Time { return preCutover }
 	srv := howhttptest.NewServer(statsTestMux(t))
 	defer srv.Close()
 
-	// A TLS 1.2 client with one group and no post-quantum, twice.
+	// A TLS 1.2 client with one group, no post-quantum and RC4 on offer, 40
+	// times.
 	tls12Conf := srv.ClientTLSConfig()
 	tls12Conf.NextProtos = []string{"http/1.1"}
 	tls12Conf.MaxVersion = stdtls.VersionTLS12
-	tls12Conf.CipherSuites = []uint16{stdtls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, stdtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+	tls12Conf.CipherSuites = []uint16{stdtls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, stdtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, stdtls.TLS_RSA_WITH_RC4_128_SHA}
 	tls12Conf.CurvePreferences = []stdtls.CurveID{stdtls.X25519}
 	tls12Client := &http.Client{Transport: &http.Transport{TLSClientConfig: tls12Conf, DisableKeepAlives: true}}
-	statsGet(t, tls12Client, srv.URL+"/a/check", nil)
-	statsGet(t, tls12Client, srv.URL+"/", nil)
+	tls12Rating := statsGetRating(t, tls12Client, srv.URL+"/a/check")
+	for range 19 {
+		statsGet(t, tls12Client, srv.URL+"/a/check", nil)
+	}
+	for range 20 {
+		statsGet(t, tls12Client, srv.URL+"/", nil)
+	}
 
-	// A TLS 1.3 client with a post-quantum group, three times, one of them
-	// from a blocked origin.
+	// A TLS 1.3 client with a post-quantum group, 60 times, 10 of them from a
+	// blocked origin.
 	tls13Conf := srv.ClientTLSConfig()
 	tls13Conf.NextProtos = []string{"http/1.1"}
 	tls13Conf.MinVersion = stdtls.VersionTLS13
 	tls13Conf.CurvePreferences = []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519}
 	tls13Client := &http.Client{Transport: &http.Transport{TLSClientConfig: tls13Conf, DisableKeepAlives: true}}
-	statsGet(t, tls13Client, srv.URL+"/a/check", nil)
-	statsGet(t, tls13Client, srv.URL+"/", nil)
-	statsGet(t, tls13Client, srv.URL+"/a/check", http.Header{"Origin": {"https://blocked.com"}})
+	tls13Rating := statsGetRating(t, tls13Client, srv.URL+"/a/check")
+	for range 29 {
+		statsGet(t, tls13Client, srv.URL+"/a/check", nil)
+	}
+	for range 20 {
+		statsGet(t, tls13Client, srv.URL+"/", nil)
+	}
+	for range 10 {
+		statsGet(t, tls13Client, srv.URL+"/a/check", http.Header{"Origin": {"https://blocked.com"}})
+	}
 
 	// These build no report, so they are not counted.
 	statsGet(t, tls13Client, srv.URL+"/healthcheck", nil)
@@ -235,47 +342,53 @@ func TestClientStatsCountsRealHandshakes(t *testing.T) {
 	cs.flush()
 	got := lines()
 
-	wantStat(t, got, statKindTotal, statKindTotal, 5)
+	wantStat(t, got, statKindTotal, statKindTotal, 100)
 	for _, l := range got {
-		if l.total != 5 {
-			t.Errorf("total: want 5 on every line, got %d on %v", l.total, l)
-		}
-		if l.count > l.total {
-			t.Errorf("count: want at most the total, got %v", l)
+		if l.total != 100 {
+			t.Errorf("total: want 100 on every line, got %d on %v", l.total, l)
 		}
 		if l.window <= 0 {
 			t.Errorf("window: want above zero, got %v", l)
 		}
 	}
 
-	// TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 and its ECDSA twin, from the TLS
-	// 1.2 client only.
-	wantStat(t, got, statKindCipherSuite, "0xc02f", 2)
-	wantStat(t, got, statKindCipherSuite, "0xc02b", 2)
+	// TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, its ECDSA twin and RC4, from the
+	// TLS 1.2 client only.
+	wantStat(t, got, statKindCipherSuite, "0xc02f", 40)
+	wantStat(t, got, statKindCipherSuite, "0xc02b", 40)
+	wantStat(t, got, statKindCipherSuite, "0x0005", 40)
 	// TLS_AES_128_GCM_SHA256, from the TLS 1.3 client only.
-	wantStat(t, got, statKindCipherSuite, "0x1301", 3)
+	wantStat(t, got, statKindCipherSuite, "0x1301", 60)
 	wantNoStat(t, got, statKindCipherSuite, statOtherName)
 
-	wantStat(t, got, statKindGroup, "0x001d", 5) // x25519
-	wantStat(t, got, statKindGroup, "0x11ec", 3) // X25519MLKEM768
+	wantStat(t, got, statKindGroup, "0x001d", 100) // x25519
+	wantStat(t, got, statKindGroup, "0x11ec", 60)  // X25519MLKEM768
 	wantNoStat(t, got, statKindGroup, statOtherName)
 
-	wantStat(t, got, statKindOfferedVersion, "0x0304", 3)
-	wantStat(t, got, statKindOfferedVersion, "0x0303", 2)
-	wantStat(t, got, statKindNegotiatedVersion, "0x0304", 3)
-	wantStat(t, got, statKindNegotiatedVersion, "0x0303", 2)
+	wantStat(t, got, statKindOfferedVersion, "0x0304", 60)
+	wantStat(t, got, statKindOfferedVersion, "0x0303", 40)
+	wantStat(t, got, statKindNegotiatedVersion, "0x0304", 60)
+	wantStat(t, got, statKindNegotiatedVersion, "0x0303", 40)
 
-	wantStat(t, got, statKindPostQuantum, "yes", 3)
+	wantStat(t, got, statKindPostQuantum, "yes", 60)
 	wantNoStat(t, got, statKindCompression, "yes")
 
-	var ratings, sigSchemes uint64
+	// Each report is counted under the rating that the report itself gave
+	// its client, which the two clients here differ in.
+	if tls12Rating != bad || tls13Rating != okay {
+		t.Fatalf("want the TLS 1.2 client rated %s and the TLS 1.3 one %s, got %s and %s", bad, okay, tls12Rating, tls13Rating)
+	}
+	wantStat(t, got, statKindRating, string(tls12Rating), 40)
+	wantStat(t, got, statKindRating, string(tls13Rating), 60)
+
+	var ratingLines, sigSchemes int
 	for _, l := range got {
 		switch l.kind {
 		case statKindRating:
-			ratings += l.count
+			ratingLines++
 		case statKindSignatureScheme:
 			sigSchemes++
-			if l.count != 5 && l.count != 3 && l.count != 2 {
+			if l.count != 100 && l.count != 60 && l.count != 40 {
 				t.Errorf("signature scheme count: want one of the client counts, got %v", l)
 			}
 		}
@@ -286,8 +399,8 @@ func TestClientStatsCountsRealHandshakes(t *testing.T) {
 			t.Errorf("name of 0x11ec: want %q, got %q", "X25519MLKEM768", l.name)
 		}
 	}
-	if ratings != 5 {
-		t.Errorf("ratings: want the rating lines to add up to 5, got %d", ratings)
+	if ratingLines != 2 {
+		t.Errorf("ratings: want the two rating lines alone, got %d", ratingLines)
 	}
 	if sigSchemes == 0 {
 		t.Errorf("signature schemes: want a line for each the Go client offers, got none")
@@ -314,13 +427,15 @@ func TestClientStatsLinesHoldNothingOfTheRequest(t *testing.T) {
 	tlsConf := srv.ClientTLSConfig()
 	tlsConf.NextProtos = []string{"http/1.1"}
 	c := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConf, DisableKeepAlives: true}}
-	statsGet(t, c, srv.URL+"/a/check?key="+apiKey, h)
-	statsGet(t, c, srv.URL+"/?key="+apiKey, h)
+	for range statsWindowFloor / 2 {
+		statsGet(t, c, srv.URL+"/a/check?key="+apiKey, h)
+		statsGet(t, c, srv.URL+"/?key="+apiKey, h)
+	}
 	cs.flush()
 
 	out := buf.String()
-	if !strings.Contains(out, "clientStats.kind=total") || !strings.Contains(out, "clientStats.count=2") {
-		t.Fatalf("want the two reports counted, got:\n%s", out)
+	if !strings.Contains(out, "clientStats.kind=total") || !strings.Contains(out, fmt.Sprintf("clientStats.count=%d ", statsWindowFloor)) {
+		t.Fatalf("want the %d reports counted, got:\n%s", statsWindowFloor, out)
 	}
 	for _, secret := range []string{
 		userAgent, "StatsTestAgent",
@@ -394,19 +509,19 @@ func TestClientStatsInventedIDsAreOther(t *testing.T) {
 	if !ci.UnknownCipherSuiteSupported {
 		t.Fatalf("want the server to have seen the made-up cipher suites: %#v", ci)
 	}
-	cs.observe(c.ConnectionState(), ci.Rating)
+	observeN(cs, 100, c.ConnectionState(), ci.Rating)
 	cs.flush()
 	got := lines()
 
-	wantStat(t, got, statKindTotal, statKindTotal, 1)
-	wantStat(t, got, statKindCipherSuite, "0xcca8", 1)
-	wantStat(t, got, statKindCipherSuite, statOtherName, 1)
-	wantStat(t, got, statKindGroup, "0x001d", 1)
-	wantStat(t, got, statKindGroup, statOtherName, 1)
-	wantStat(t, got, statKindOfferedVersion, "0x0303", 1)
-	wantStat(t, got, statKindOfferedVersion, statOtherName, 1)
-	wantStat(t, got, statKindNegotiatedVersion, "0x0303", 1)
-	wantStat(t, got, statKindRating, string(bad), 1)
+	wantStat(t, got, statKindTotal, statKindTotal, 100)
+	wantStat(t, got, statKindCipherSuite, "0xcca8", 100)
+	wantStat(t, got, statKindCipherSuite, statOtherName, 100)
+	wantStat(t, got, statKindGroup, "0x001d", 100)
+	wantStat(t, got, statKindGroup, statOtherName, 100)
+	wantStat(t, got, statKindOfferedVersion, "0x0303", 100)
+	wantStat(t, got, statKindOfferedVersion, statOtherName, 100)
+	wantStat(t, got, statKindNegotiatedVersion, "0x0303", 100)
+	wantStat(t, got, statKindRating, string(bad), 100)
 	for _, l := range got {
 		for _, invented := range []string{"fffd", "eeee", "fe42", "fe43", "7f7f"} {
 			if strings.Contains(strings.ToLower(l.id+l.name), invented) {
@@ -432,8 +547,8 @@ func TestClientStatsOutputIsBounded(t *testing.T) {
 	for i := range 256 {
 		st.CompressionMethods = append(st.CompressionMethods, uint8(i))
 	}
-	cs.observe(st, rating("a rating <that> isn't=one of ours"))
-	cs.observe(st, rating(strings.Repeat("x", 1<<16)))
+	observeN(cs, 50, st, rating("a rating <that> isn't=one of ours"))
+	observeN(cs, 50, st, rating(strings.Repeat("x", 1<<16)))
 	cs.flush()
 	got := lines()
 
@@ -473,8 +588,8 @@ func TestClientStatsOutputIsBounded(t *testing.T) {
 		if !wantNames[l.kind][l.name] {
 			t.Errorf("name: want one from our own tables, got %v", l)
 		}
-		if l.count != 2 || l.total != 2 {
-			t.Errorf("want each feature counted once per report, 2 of 2, got %v", l)
+		if l.count != 100 || l.total != 100 {
+			t.Errorf("want each feature counted once per report, 100 of 100, got %v", l)
 		}
 	}
 	for kind, want := range wantLines {
@@ -490,7 +605,7 @@ func TestClientStatsOutputIsBounded(t *testing.T) {
 
 	// A second window of made-up ids alone is the totals line, the "other"
 	// line of each kind, and the made-up rating.
-	cs.observe(tls.ConnectionState{
+	observeN(cs, 100, tls.ConnectionState{
 		Version:                      0x0001,
 		ClientCipherSuites:           []uint16{0xfffd, 0xfffc, 0xfffd},
 		SupportedCurves:              []tls.CurveID{0xfe42, 0xfe43},
@@ -500,11 +615,11 @@ func TestClientStatsOutputIsBounded(t *testing.T) {
 	cs.flush()
 	second := lines()[len(got):]
 	if len(second) != 7 {
-		t.Errorf("want 7 lines for a report of made-up ids alone, got %d: %v", len(second), second)
+		t.Errorf("want 7 lines for reports of made-up ids alone, got %d: %v", len(second), second)
 	}
 	for _, l := range second {
-		if l.id != "" || (l.name != statOtherName && l.name != statKindTotal) || l.count != 1 {
-			t.Errorf("want only \"other\" lines of count 1, got %v", l)
+		if l.id != "" || (l.name != statOtherName && l.name != statKindTotal) || l.count != 100 {
+			t.Errorf("want only \"other\" lines of count 100, got %v", l)
 		}
 	}
 }
@@ -513,7 +628,7 @@ func TestClientStatsOutputIsBounded(t *testing.T) {
 // number of reports.
 func TestClientStatsCountsAFeatureOncePerReport(t *testing.T) {
 	cs, lines := newTestClientStats(t)
-	cs.observe(tls.ConnectionState{
+	observeN(cs, 100, tls.ConnectionState{
 		Version:                      tls.VersionTLS13,
 		ClientCipherSuites:           []uint16{0x1301, 0x1301, 0x1302, 0x1301},
 		SupportedCurves:              []tls.CurveID{tls.X25519, tls.X25519},
@@ -524,49 +639,47 @@ func TestClientStatsCountsAFeatureOncePerReport(t *testing.T) {
 	}, okay)
 	cs.flush()
 	got := lines()
-	wantStat(t, got, statKindCipherSuite, "0x1301", 1)
-	wantStat(t, got, statKindCipherSuite, "0x1302", 1)
-	wantStat(t, got, statKindGroup, "0x001d", 1)
-	wantStat(t, got, statKindSignatureScheme, "0x0804", 1)
-	wantStat(t, got, statKindOfferedVersion, "0x0304", 1)
-	wantStat(t, got, statKindNegotiatedVersion, "0x0304", 1)
-	wantStat(t, got, statKindRating, string(okay), 1)
-	wantStat(t, got, statKindSessionTickets, "yes", 1)
-	wantStat(t, got, statKindCompression, "yes", 1)
+	wantStat(t, got, statKindCipherSuite, "0x1301", 100)
+	wantStat(t, got, statKindCipherSuite, "0x1302", 100)
+	wantStat(t, got, statKindGroup, "0x001d", 100)
+	wantStat(t, got, statKindSignatureScheme, "0x0804", 100)
+	wantStat(t, got, statKindOfferedVersion, "0x0304", 100)
+	wantStat(t, got, statKindNegotiatedVersion, "0x0304", 100)
+	wantStat(t, got, statKindRating, string(okay), 100)
+	wantStat(t, got, statKindSessionTickets, "yes", 100)
+	wantStat(t, got, statKindCompression, "yes", 100)
 	wantNoStat(t, got, statKindPostQuantum, "yes")
 	if len(got) != 10 {
 		t.Errorf("want 10 lines, got %d: %v", len(got), got)
 	}
 }
 
-// Each window starts from zero, and closing writes the last, partial window
-// and then counts no more.
+// Each written window starts the next from zero, an empty window writes
+// nothing, and closing writes the last, partial window and then counts no
+// more.
 func TestClientStatsWindowResetsAndCloseFlushes(t *testing.T) {
 	cs, lines := newTestClientStats(t)
 	st := tls.ConnectionState{Version: tls.VersionTLS13, ClientCipherSuites: []uint16{0x1301}}
 
-	cs.observe(st, okay)
-	cs.observe(st, okay)
+	observeN(cs, 200, st, okay)
 	cs.flush()
 	first := lines()
-	wantStat(t, first, statKindTotal, statKindTotal, 2)
-	wantStat(t, first, statKindCipherSuite, "0x1301", 2)
+	wantStat(t, first, statKindTotal, statKindTotal, 200)
+	wantStat(t, first, statKindCipherSuite, "0x1301", 200)
 
-	// An empty window is its totals line alone.
 	cs.flush()
-	second := lines()[len(first):]
-	if len(second) != 1 || second[0].kind != statKindTotal || second[0].count != 0 {
-		t.Errorf("want one totals line of zero for an empty window, got %v", second)
+	if second := lines()[len(first):]; len(second) != 0 {
+		t.Errorf("want nothing written for an empty window, got %v", second)
 	}
 
-	cs.observe(st, okay)
+	observeN(cs, 100, st, okay)
 	cs.close()
-	third := lines()[len(first)+len(second):]
-	wantStat(t, third, statKindTotal, statKindTotal, 1)
-	wantStat(t, third, statKindCipherSuite, "0x1301", 1)
+	third := lines()[len(first):]
+	wantStat(t, third, statKindTotal, statKindTotal, 100)
+	wantStat(t, third, statKindCipherSuite, "0x1301", 100)
 
 	n := len(lines())
-	cs.observe(st, okay)
+	observeN(cs, 200, st, okay)
 	cs.flush()
 	cs.close()
 	if got := lines(); len(got) != n {
@@ -574,7 +687,188 @@ func TestClientStatsWindowResetsAndCloseFlushes(t *testing.T) {
 	}
 }
 
-// run writes a window each time the ticker fires and stops with its context.
+// The floors are what keeps a quiet window from being a list of what its few
+// clients offered. If one of these numbers has to go down, the comment on the
+// constants and what we tell people about the counts change with it.
+func TestClientStatsFloorValues(t *testing.T) {
+	if statsCountFloor < 10 {
+		t.Errorf("statsCountFloor: want at least 10, got %d", statsCountFloor)
+	}
+	if statsWindowFloor < 10*statsCountFloor {
+		t.Errorf("statsWindowFloor: want at least ten times statsCountFloor, got %d", statsWindowFloor)
+	}
+}
+
+// A window under the floor is not written, whatever is in it: not at the end
+// of an interval, where it goes on counting until it reaches the floor, and
+// not at shutdown, where it is dropped.
+func TestClientStatsWindowFloor(t *testing.T) {
+	st := tls.ConnectionState{Version: tls.VersionTLS13, ClientCipherSuites: []uint16{0x1301}, SessionTicketsSupported: true}
+
+	for _, n := range []int{0, 1, 2, statsCountFloor, statsWindowFloor - 1} {
+		cs, lines := newTestClientStats(t)
+		observeN(cs, n, st, okay)
+		cs.flush()
+		if got := lines(); len(got) != 0 {
+			t.Errorf("%d reports: want nothing written at the end of an interval, got %v", n, got)
+		}
+		cs.close()
+		if got := lines(); len(got) != 0 {
+			t.Errorf("%d reports: want nothing written at shutdown, got %v", n, got)
+		}
+	}
+
+	// The window that was too small goes on, so no report is lost to a quiet
+	// interval, and the line says how long the counting really took.
+	cs, lines := newTestClientStats(t)
+	observeN(cs, statsWindowFloor-1, st, okay)
+	started := time.Now()
+	cs.flush()
+	time.Sleep(20 * time.Millisecond)
+	cs.flush()
+	cs.observe(st, okay)
+	if got := lines(); len(got) != 0 {
+		t.Fatalf("want nothing written before the window ends, got %v", got)
+	}
+	cs.flush()
+	got := lines()
+	wantStat(t, got, statKindTotal, statKindTotal, statsWindowFloor)
+	wantStat(t, got, statKindCipherSuite, "0x1301", statsWindowFloor)
+	wantStat(t, got, statKindSessionTickets, "yes", statsWindowFloor)
+	for _, l := range got {
+		if l.window < 20*time.Millisecond || l.window > time.Since(started)+time.Second {
+			t.Errorf("window: want the time since the counting began, got %v", l)
+		}
+	}
+
+	// At shutdown a window at the floor is written.
+	cs, lines = newTestClientStats(t)
+	observeN(cs, statsWindowFloor, st, okay)
+	cs.close()
+	wantStat(t, lines(), statKindTotal, statKindTotal, statsWindowFloor)
+}
+
+// A feature that fewer than statsCountFloor of a window's reports had gets no
+// line, of any kind, and every number that is written is rounded to a
+// multiple of statsCountFloor.
+func TestClientStatsCountFloorAndRounding(t *testing.T) {
+	cs, lines := newTestClientStats(t)
+	common := tls.ConnectionState{
+		Version:                      tls.VersionTLS13,
+		ClientCipherSuites:           []uint16{0x1301},
+		SupportedCurves:              []tls.CurveID{tls.X25519},
+		SupportedSignatureAlgorithms: []tls.SignatureScheme{0x0804},
+		SupportedVersions:            []uint16{tls.VersionTLS13},
+	}
+	// Everything about this client is its own, and there are 9 reports of it.
+	rare := tls.ConnectionState{
+		Version:                      tls.VersionTLS12,
+		ClientCipherSuites:           []uint16{0xc02f, 0xfffd},
+		SupportedCurves:              []tls.CurveID{tls.X25519MLKEM768, 0xfe42},
+		SupportedSignatureAlgorithms: []tls.SignatureScheme{0x0403, 0xfe42},
+		SupportedVersions:            []uint16{tls.VersionTLS12, 0x7f7f},
+		SessionTicketsSupported:      true,
+		CompressionMethods:           []uint8{1},
+	}
+	// This one has 10 reports, and differs in one cipher suite.
+	atFloor := common
+	atFloor.ClientCipherSuites = []uint16{0x1301, 0x1302}
+	// And this one 15.
+	fifteen := common
+	fifteen.ClientCipherSuites = []uint16{0x1301, 0x1303}
+
+	observeN(cs, 100, common, okay)
+	observeN(cs, statsCountFloor-1, rare, bad)
+	observeN(cs, statsCountFloor, atFloor, okay)
+	observeN(cs, 15, fifteen, improvable)
+	cs.flush()
+	got := lines()
+
+	// 134 reports in all.
+	wantStat(t, got, statKindTotal, statKindTotal, 130)
+	for _, l := range got {
+		if l.total != 130 {
+			t.Errorf("total: want 130 on every line, got %v", l)
+		}
+	}
+	wantStat(t, got, statKindCipherSuite, "0x1301", 130) // 125
+	wantStat(t, got, statKindCipherSuite, "0x1302", 10)  // 10
+	wantStat(t, got, statKindCipherSuite, "0x1303", 20)  // 15
+	wantStat(t, got, statKindGroup, "0x001d", 130)       // 125
+	wantStat(t, got, statKindSignatureScheme, "0x0804", 130)
+	wantStat(t, got, statKindOfferedVersion, "0x0304", 130)
+	wantStat(t, got, statKindNegotiatedVersion, "0x0304", 130)
+	wantStat(t, got, statKindRating, string(okay), 110)
+	wantStat(t, got, statKindRating, string(improvable), 20)
+
+	wantNoStat(t, got, statKindCipherSuite, "0xc02f")
+	wantNoStat(t, got, statKindCipherSuite, statOtherName)
+	wantNoStat(t, got, statKindGroup, "0x11ec")
+	wantNoStat(t, got, statKindGroup, statOtherName)
+	wantNoStat(t, got, statKindSignatureScheme, "0x0403")
+	wantNoStat(t, got, statKindSignatureScheme, statOtherName)
+	wantNoStat(t, got, statKindOfferedVersion, "0x0303")
+	wantNoStat(t, got, statKindOfferedVersion, statOtherName)
+	wantNoStat(t, got, statKindNegotiatedVersion, "0x0303")
+	wantNoStat(t, got, statKindRating, string(bad))
+	wantNoStat(t, got, statKindPostQuantum, "yes")
+	wantNoStat(t, got, statKindSessionTickets, "yes")
+	wantNoStat(t, got, statKindCompression, "yes")
+	if len(got) != 10 {
+		t.Errorf("want 10 lines, got %d: %v", len(got), got)
+	}
+
+	for n, want := range map[uint64]uint64{10: 10, 14: 10, 15: 20, 24: 20, 25: 30, 99: 100, 100: 100, 104: 100, 105: 110, 6004: 6000} {
+		if got := roundStat(n); got != want {
+			t.Errorf("roundStat(%d): want %d, got %d", n, want, got)
+		}
+	}
+}
+
+// One client that is unlike the rest of its window gets no line of its own,
+// and here it moves no other line either: the lines are those of a window in
+// which it never was. (It can move the others by one step of the rounding
+// when the window's total sits on a rounding edge, which 121 does not.)
+func TestClientStatsLoneClientLeavesNoLine(t *testing.T) {
+	crowd := browserShapedState()
+	lone := tls.ConnectionState{
+		Version:                      tls.VersionTLS12,
+		ClientCipherSuites:           []uint16{0xc02f, 0x000a, 0x0005, 0xfffd},
+		SupportedCurves:              []tls.CurveID{0x0019, 0xfe42},
+		SupportedSignatureAlgorithms: []tls.SignatureScheme{0x0203, 0x0603},
+		SupportedVersions:            []uint16{tls.VersionTLS12, tls.VersionTLS11},
+		CompressionMethods:           []uint8{1},
+	}
+	strip := func(ls []statLine) []statLine {
+		out := make([]statLine, len(ls))
+		for i, l := range ls {
+			l.window = 0
+			out[i] = l
+		}
+		return out
+	}
+
+	without, withoutLines := newTestClientStats(t)
+	observeN(without, 120, crowd, okay)
+	without.flush()
+	want := strip(withoutLines())
+
+	with, withLines := newTestClientStats(t)
+	observeN(with, 60, crowd, okay)
+	with.observe(lone, bad)
+	observeN(with, 60, crowd, okay)
+	with.flush()
+	got := strip(withLines())
+
+	if len(want) == 0 {
+		t.Fatalf("want the crowd's window written")
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("want the same lines with and without the one client,\nwith:    %v\nwithout: %v", got, want)
+	}
+}
+
+// run ends a window each time the ticker fires and stops with its context.
 func TestClientStatsRun(t *testing.T) {
 	cs, lines := newTestClientStats(t)
 	tick := make(chan time.Time)
@@ -585,7 +879,7 @@ func TestClientStatsRun(t *testing.T) {
 		close(done)
 	}()
 
-	cs.observe(tls.ConnectionState{Version: tls.VersionTLS13}, okay)
+	observeN(cs, 100, tls.ConnectionState{Version: tls.VersionTLS13}, okay)
 	tick <- time.Now()
 	// The second send is taken only once the first window has been written.
 	tick <- time.Now()
@@ -602,14 +896,15 @@ func TestClientStatsRun(t *testing.T) {
 			totals = append(totals, l.count)
 		}
 	}
-	if len(totals) < 1 || totals[0] != 1 {
-		t.Errorf("want the first window to hold the one report, got totals %v", totals)
+	if len(totals) != 1 || totals[0] != 100 {
+		t.Errorf("want one window, holding the 100 reports, got totals %v", totals)
 	}
 }
 
 // Reports counted while windows end land in exactly one window each, whole:
 // in every window each feature's count is that window's total, and the totals
-// add up to the reports made. Run with -race.
+// add up to the reports made, as near as the rounding of each window lets
+// them. Run with -race.
 func TestClientStatsConcurrentObserveAndFlush(t *testing.T) {
 	cs, lines := newTestClientStats(t)
 	st := tls.ConnectionState{
@@ -649,17 +944,21 @@ func TestClientStatsConcurrentObserveAndFlush(t *testing.T) {
 	<-flushed
 	cs.close()
 
-	var sum uint64
+	var sum, windows uint64
 	for _, l := range lines() {
 		if l.kind == statKindTotal {
 			sum += l.count
+			windows++
 		}
 		if l.count != l.total {
 			t.Fatalf("want every line of a window to count all of its reports, got %v", l)
 		}
 	}
-	if sum != workers*perWorker {
-		t.Errorf("totals over all windows: want %d, got %d", workers*perWorker, sum)
+	// Each window's total is off by at most half of statsCountFloor, and the
+	// last window is dropped if it is under statsWindowFloor.
+	slack := windows * statsCountFloor / 2
+	if sum+slack+statsWindowFloor <= workers*perWorker || sum > workers*perWorker+slack {
+		t.Errorf("totals over %d windows: want %d, give or take the rounding, got %d", windows, workers*perWorker, sum)
 	}
 }
 
@@ -728,7 +1027,234 @@ func BenchmarkClientStatsFlush(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		cs.observe(st, okay)
+		b.StopTimer()
+		observeN(cs, statsWindowFloor, st, okay)
+		b.StartTimer()
 		cs.flush()
 	}
+}
+
+// runMainEnv, when set, makes TestRunMain run main in this process.
+const runMainEnv = "HOWSMYSSL_TEST_RUN_MAIN"
+
+// TestRunMain is not a test of its own. TestClientStatsInMain starts this test
+// binary again with runMainEnv set and the server's flags, and this runs main
+// with them, so that what main itself does with -clientStatsInterval is
+// checked.
+func TestRunMain(t *testing.T) {
+	if os.Getenv(runMainEnv) == "" {
+		t.Skip("runs only as the child process of TestClientStatsInMain")
+	}
+	main()
+}
+
+// freeAddr returns a localhost address that nothing listened on a moment ago.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("Listen: %s", err)
+	}
+	defer l.Close()
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %s", err)
+	}
+	// By name, as the development certificate is for the name.
+	return net.JoinHostPort("localhost", port)
+}
+
+// mainProcess is the server's main, running in a child process.
+type mainProcess struct {
+	cmd            *exec.Cmd
+	url            string
+	stdout, stderr *lockedBuffer
+	done           chan error
+}
+
+func startMainProcess(t *testing.T, args ...string) *mainProcess {
+	t.Helper()
+	httpsAddr := freeAddr(t)
+	args = append([]string{
+		"-test.run=^TestRunMain$",
+		"-httpsAddr=" + httpsAddr,
+		"-vhost=" + httpsAddr,
+		"-httpAddr=" + freeAddr(t),
+		"-adminAddr=" + freeAddr(t),
+	}, args...)
+	mp := &mainProcess{
+		cmd:    exec.Command(os.Args[0], args...),
+		url:    "https://" + httpsAddr,
+		stdout: &lockedBuffer{},
+		stderr: &lockedBuffer{},
+		done:   make(chan error, 1),
+	}
+	mp.cmd.Env = append(os.Environ(), runMainEnv+"=1")
+	mp.cmd.Stdout = mp.stdout
+	mp.cmd.Stderr = mp.stderr
+	if err := mp.cmd.Start(); err != nil {
+		t.Fatalf("starting the server: %s", err)
+	}
+	go func() { mp.done <- mp.cmd.Wait() }()
+	t.Cleanup(func() { mp.cmd.Process.Kill() })
+	return mp
+}
+
+// lostPort reports whether the server could not listen on one of the
+// addresses that freeAddr gave it, because something else took it first.
+func (mp *mainProcess) lostPort() bool {
+	return strings.Contains(mp.stderr.String(), "address already in use")
+}
+
+// exitedMain starts main with args and waits for it to exit by itself.
+func exitedMain(t *testing.T, args ...string) (*mainProcess, error) {
+	t.Helper()
+	for range 5 {
+		mp := startMainProcess(t, args...)
+		err := mp.wait(t)
+		if !mp.lostPort() {
+			return mp, err
+		}
+	}
+	t.Fatalf("no free ports for the server in 5 tries")
+	return nil, nil
+}
+
+// servedMain starts main with args, waits until it answers, asks it for n
+// reports, and then stops it the way a deploy does.
+func servedMain(t *testing.T, n int, args ...string) *mainProcess {
+	t.Helper()
+	for range 5 {
+		mp := startMainProcess(t, args...)
+		if mp.serve(t, n) {
+			return mp
+		}
+	}
+	t.Fatalf("no free ports for the server in 5 tries")
+	return nil
+}
+
+// wait returns how the process ended.
+func (mp *mainProcess) wait(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-mp.done:
+		return err
+	case <-time.After(60 * time.Second):
+		t.Fatalf("the server did not exit. stdout:\n%s\nstderr:\n%s", mp.stdout, mp.stderr)
+		return nil
+	}
+}
+
+// serve is servedMain for a server that is already started. It returns false
+// if the server lost one of its ports before it answered.
+func (mp *mainProcess) serve(t *testing.T, n int) bool {
+	t.Helper()
+	pool := x509.NewCertPool()
+	pool.AddCert(rootCA)
+	c := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &stdtls.Config{RootCAs: pool}},
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		select {
+		case werr := <-mp.done:
+			if mp.lostPort() {
+				return false
+			}
+			t.Fatalf("the server exited before it answered: %v. stderr:\n%s", werr, mp.stderr)
+		default:
+		}
+		resp, err := c.Get(mp.url + "/healthcheck")
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server never answered: %s. stderr:\n%s", err, mp.stderr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for range n {
+		statsGet(t, c, mp.url+"/a/check", nil)
+	}
+	if err := mp.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("stopping the server: %s", err)
+	}
+	if err := mp.wait(t); err != nil {
+		t.Fatalf("want the server to stop cleanly, got %v. stderr:\n%s", err, mp.stderr)
+	}
+	return true
+}
+
+// What main does with the flag, on the real server in a process of its own:
+// without it there is no counter, an interval under the minimum stops
+// startup, and with it the last window is written at shutdown if it has
+// reached the floor and dropped if it has not.
+func TestClientStatsInMain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts the server as a process")
+	}
+	const statsLine = "clientStats.kind="
+	requestLines := func(mp *mainProcess) int {
+		return strings.Count(mp.stdout.String(), "requests.requestURL=/a/check ")
+	}
+
+	t.Run("Off", func(t *testing.T) {
+		t.Parallel()
+		mp := servedMain(t, statsWindowFloor)
+		if got := requestLines(mp); got != statsWindowFloor {
+			t.Errorf("want %d request lines on stdout, got %d", statsWindowFloor, got)
+		}
+		if out := mp.stdout.String(); strings.Contains(out, statsLine) {
+			t.Errorf("want no counts lines without the flag, got:\n%s", out)
+		}
+	})
+	t.Run("ZeroIsOff", func(t *testing.T) {
+		t.Parallel()
+		mp := servedMain(t, statsWindowFloor, "-clientStatsInterval=0")
+		if out := mp.stdout.String(); strings.Contains(out, statsLine) {
+			t.Errorf("want no counts lines for an interval of 0, got:\n%s", out)
+		}
+	})
+	for _, interval := range []string{"1ns", "59s", "-1h"} {
+		t.Run("Refuses"+interval, func(t *testing.T) {
+			t.Parallel()
+			mp, err := exitedMain(t, "-clientStatsInterval="+interval)
+			if err == nil {
+				t.Errorf("want startup to fail for an interval of %s, but the server exited cleanly", interval)
+			}
+			if errOut := mp.stderr.String(); !strings.Contains(errOut, "clientStatsInterval must") {
+				t.Errorf("want a message about the flag on stderr, got:\n%s", errOut)
+			}
+			if out := mp.stdout.String(); strings.Contains(out, statsLine) {
+				t.Errorf("want no counts lines, got:\n%s", out)
+			}
+		})
+	}
+	t.Run("LastWindowAtShutdown", func(t *testing.T) {
+		t.Parallel()
+		// The interval never ends in this test, so the only window is the one
+		// that shutdown writes.
+		mp := servedMain(t, statsWindowFloor, "-clientStatsInterval=1h")
+		out := mp.stdout.String()
+		want := fmt.Sprintf("clientStats.kind=total clientStats.id=\"\" clientStats.name=total clientStats.count=%d clientStats.total=%d ", statsWindowFloor, statsWindowFloor)
+		if !strings.Contains(out, want) {
+			t.Errorf("want the last window's totals line, %q, on stdout, got:\n%s", want, out)
+		}
+		if got := requestLines(mp); got != statsWindowFloor {
+			t.Errorf("want %d request lines on stdout, got %d", statsWindowFloor, got)
+		}
+	})
+	t.Run("LastWindowUnderTheFloor", func(t *testing.T) {
+		t.Parallel()
+		mp := servedMain(t, statsWindowFloor-1, "-clientStatsInterval=1h")
+		if got := requestLines(mp); got != statsWindowFloor-1 {
+			t.Errorf("want %d request lines on stdout, got %d", statsWindowFloor-1, got)
+		}
+		if out := mp.stdout.String(); strings.Contains(out, statsLine) {
+			t.Errorf("want a last window under the floor dropped, got:\n%s", out)
+		}
+	})
 }

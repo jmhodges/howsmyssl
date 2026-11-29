@@ -15,19 +15,22 @@ import (
 // clientStats counts the TLS features that clients offer, summed over every
 // report built in a window of time, and writes the sums out as log lines when
 // the window ends. It is how we learn what cipher suites, groups, signature
-// schemes and versions are in use without keeping anything about any one
-// client.
+// schemes and versions are in use.
 //
 // The rules it keeps, each of which client_stats_test.go checks:
 //
 //   - A line holds a feature, how many reports offered it, and the window.
-//     Nothing in a line comes from one request: no address, no header, and
-//     never the list of what one client offered.
+//     Nothing in a line is text from a request: no address and no header.
 //   - The names in the lines come only from our own tables (allCipherSuites,
 //     allNamedGroups and so on). Nothing a client sent is written as text.
 //   - An id our tables don't name (a GREASE value, or one a client made up)
 //     is counted in a single "other" line per kind. A client can't make the
 //     output or the memory grow by inventing ids.
+//   - No window is written with fewer than statsWindowFloor reports in it,
+//     no line for a feature that fewer than statsCountFloor of the window's
+//     reports offered, and every number written is rounded to a multiple of
+//     statsCountFloor. See those constants for what that does and doesn't
+//     keep from a reader.
 //
 // A nil *clientStats counts nothing, which is what the server runs with unless
 // -clientStatsInterval is set.
@@ -51,6 +54,43 @@ type clientStats struct {
 	start  time.Time
 	closed bool
 }
+
+// The floors on what clientStats writes. They are constants, not flags, so
+// that what is said here holds wherever the counting is on.
+//
+// The lines are sums, and a sum over few reports is close to a list of what
+// those few clients offered: a window of one report would be that client's
+// whole offer, and a count of 1 marks what only one client sent. So:
+//
+//   - A window is written only once it holds statsWindowFloor reports. Until
+//     then it goes on counting through the ends of intervals, and whatever is
+//     left under the floor at shutdown is dropped, unwritten.
+//   - A feature gets a line only if at least statsCountFloor of the window's
+//     reports offered it. A missing line says only "fewer than that".
+//   - Every count and total written is rounded to the nearest multiple of
+//     statsCountFloor, so that taking one line from another, or from the
+//     total, never gives an exact small number of reports.
+//
+// What the floors can't do:
+//
+//   - They count reports, not clients. One client that asks statsWindowFloor
+//     times in a window that is otherwise quiet fills it alone, and the lines
+//     are then what that client offered.
+//   - Someone who already knows what the other clients of a window offered
+//     (the request lines in the same output give each one's user agent) can
+//     sometimes take them away and see what is left. The rounding hides a
+//     lone client from that most of the time, not always.
+//   - A line whose count is the whole total says that every client of that
+//     window offered the feature.
+const (
+	statsWindowFloor = 100
+	statsCountFloor  = 10
+)
+
+// minClientStatsInterval is the shortest -clientStatsInterval the server
+// starts with. A window writes at most one line per feature our tables name,
+// so this bounds the lines written per minute.
+const minClientStatsInterval = time.Minute
 
 // The kinds of line that clientStats writes.
 const (
@@ -142,6 +182,23 @@ func newClientStats(logger *slog.Logger) *clientStats {
 	return cs
 }
 
+// startClientStats returns the counter that the server runs with for the
+// given -clientStatsInterval, already writing a window to logger each interval
+// until ctx is done. For an interval of zero the counter is nil: nothing is
+// counted and nothing is started. Any other interval under
+// minClientStatsInterval, a negative one too, is an error.
+func startClientStats(ctx context.Context, interval time.Duration, logger *slog.Logger) (*clientStats, error) {
+	if interval == 0 {
+		return nil, nil
+	}
+	if interval < minClientStatsInterval {
+		return nil, fmt.Errorf("clientStatsInterval must be 0 (off) or at least %s, but was %s", minClientStatsInterval, interval)
+	}
+	cs := newClientStats(logger)
+	go cs.run(ctx, time.Tick(interval))
+	return cs, nil
+}
+
 func (cs *clientStats) newWindow() *statsWindow {
 	return &statsWindow{
 		suites:     make([]atomic.Uint64, len(cs.suites.ids)),
@@ -213,7 +270,7 @@ func countIDs[T ~uint16](t *idTable, counts []atomic.Uint64, seen []uint64, ids 
 	}
 }
 
-// run writes the counts out each time tick fires, until ctx is done.
+// run ends an interval each time tick fires, until ctx is done.
 func (cs *clientStats) run(ctx context.Context, tick <-chan time.Time) {
 	for {
 		select {
@@ -225,10 +282,29 @@ func (cs *clientStats) run(ctx context.Context, tick <-chan time.Time) {
 	}
 }
 
-// flush writes the lines of the window so far and starts the next one. The
-// lines are a totals line, then for each kind one line per feature that at
-// least one report had, in id order, the "other" line first.
+// roundStat rounds a count to the nearest multiple of statsCountFloor.
+func roundStat(n uint64) uint64 {
+	return (n + statsCountFloor/2) / statsCountFloor * statsCountFloor
+}
+
+// flush is called at the end of each interval. If the window so far holds at
+// least statsWindowFloor reports, it writes the window's lines and starts the
+// next window. If not, it writes nothing and the window goes on counting.
+//
+// The lines are a totals line, then for each kind one line per feature that
+// at least statsCountFloor reports had, in id order, the "other" line first.
+// Every count is rounded by roundStat.
 func (cs *clientStats) flush() {
+	cs.write(false)
+}
+
+// close is for shutdown: it writes the last window if that holds at least
+// statsWindowFloor reports, drops it if not, and stops the counting.
+func (cs *clientStats) close() {
+	cs.write(true)
+}
+
+func (cs *clientStats) write(last bool) {
 	if cs == nil {
 		return
 	}
@@ -238,17 +314,28 @@ func (cs *clientStats) flush() {
 		cs.mu.Unlock()
 		return
 	}
+	cs.closed = last
 	w, start := cs.win, cs.start
+	// observe holds mu for reading while it counts, so the window is whole
+	// and still here.
+	exact := w.total.Load()
+	if exact < statsWindowFloor {
+		cs.mu.Unlock()
+		return
+	}
 	cs.win, cs.start = cs.newWindow(), now
 	cs.mu.Unlock()
 
-	total := w.total.Load()
+	total := roundStat(exact)
 	window := now.Sub(start).Round(time.Millisecond)
 	line := func(kind, id, name string, count uint64) {
-		cs.logger.Info("client stats", "kind", kind, "id", id, "name", name, "count", count, "total", total, "window", window)
+		if count < statsCountFloor {
+			return
+		}
+		cs.logger.Info("client stats", "kind", kind, "id", id, "name", name, "count", roundStat(count), "total", total, "window", window)
 	}
 
-	line(statKindTotal, "", statKindTotal, total)
+	line(statKindTotal, "", statKindTotal, exact)
 	for _, tc := range []struct {
 		t      *idTable
 		counts []atomic.Uint64
@@ -260,27 +347,19 @@ func (cs *clientStats) flush() {
 		{cs.negotiated, w.negotiated},
 	} {
 		for slot := range tc.counts {
-			count := tc.counts[slot].Load()
-			if count == 0 {
-				continue
-			}
 			id := ""
 			if slot != 0 {
 				id = fmt.Sprintf("%#04x", tc.t.ids[slot])
 			}
-			line(tc.t.kind, id, tc.t.names[slot], count)
+			line(tc.t.kind, id, tc.t.names[slot], tc.counts[slot].Load())
 		}
 	}
 	for i := range w.ratings {
-		count := w.ratings[i].Load()
-		if count == 0 {
-			continue
-		}
 		name := statOtherName
 		if i < len(statRatings) {
 			name = string(statRatings[i])
 		}
-		line(statKindRating, "", name, count)
+		line(statKindRating, "", name, w.ratings[i].Load())
 	}
 	for _, yn := range []struct {
 		kind  string
@@ -290,20 +369,6 @@ func (cs *clientStats) flush() {
 		{statKindSessionTickets, &w.sessionTickets},
 		{statKindCompression, &w.compression},
 	} {
-		if count := yn.count.Load(); count != 0 {
-			line(yn.kind, "", "yes", count)
-		}
+		line(yn.kind, "", "yes", yn.count.Load())
 	}
-}
-
-// close writes the last, partial window and stops the counting, for use at
-// shutdown.
-func (cs *clientStats) close() {
-	if cs == nil {
-		return
-	}
-	cs.flush()
-	cs.mu.Lock()
-	cs.closed = true
-	cs.mu.Unlock()
 }

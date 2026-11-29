@@ -57,7 +57,7 @@ var (
 	adminAddr      = flag.String("adminAddr", "localhost:4567", "address to boot the admin server on")
 	headless       = flag.Bool("headless", false, "Run without templates")
 
-	clientStatsInterval = flag.Duration("clientStatsInterval", 0, "how often to write, to stdout, counts of the TLS features clients offered (one count per report built, summed over all clients). 0 turns the counting off")
+	clientStatsInterval = flag.Duration("clientStatsInterval", 0, "how often to write, to stdout, counts of the TLS features clients offered (one count per report built, summed over all clients, rounded to tens; nothing is written for fewer than 100 reports, or for a feature that fewer than 10 offered). 0 turns the counting off; otherwise at least 1m")
 
 	apiVars         = expvar.NewMap("api")
 	staticVars      = expvar.NewMap("static")
@@ -182,12 +182,9 @@ func main() {
 
 	stdoutLogger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	requestLogger := stdoutLogger.WithGroup("requests")
-	if *clientStatsInterval < 0 {
-		log.Fatalf("clientStatsInterval must not be negative, but was %s", *clientStatsInterval)
-	}
-	if *clientStatsInterval > 0 {
-		reportStats = newClientStats(stdoutLogger.WithGroup("clientStats"))
-		go reportStats.run(context.Background(), time.Tick(*clientStatsInterval))
+	reportStats, err = startClientStats(context.Background(), *clientStatsInterval, stdoutLogger.WithGroup("clientStats"))
+	if err != nil {
+		log.Fatal(err)
 	}
 	m := tlsMux(
 		routeHost,
