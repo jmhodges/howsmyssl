@@ -27,8 +27,8 @@ func checkSuiteDetailsAgree(t *testing.T, ci *clientInfo) {
 		if d.WeakReasons == nil {
 			t.Errorf("%s: weak reasons are nil, and would be null in the JSON", d.Name)
 		}
-		if !cmp.Equal(append([]string{}, reasons...), d.WeakReasons) {
-			t.Errorf("%s: weak reasons: want %v, got %v", d.Name, reasons, d.WeakReasons)
+		if want := eachOnce(reasons); !cmp.Equal(want, d.WeakReasons) {
+			t.Errorf("%s: weak reasons: want %v, got %v", d.Name, want, d.WeakReasons)
 		}
 	}
 	if !cmp.Equal(append([]string{}, ci.GivenCipherSuites...), names) {
@@ -148,6 +148,71 @@ func TestCipherSuiteDetails(t *testing.T) {
 			}
 			if ci.Rating != tc.rating {
 				t.Errorf("rating: want %s, got %s", tc.rating, ci.Rating)
+			}
+			checkSuiteDetailsAgree(t, ci)
+		})
+	}
+}
+
+// A suite the client lists many times gets one entry for each time, all the
+// same, and each entry lists each of the suite's reasons once.
+func TestCipherSuiteDetailsOfRepeatedSuite(t *testing.T) {
+	const (
+		repeats = 100
+		nssCS   = uint16(0xFEFF)
+	)
+	strong := cipherSuiteDetail{Name: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", ForwardSecret: true, WeakReasons: []string{}}
+	tests := []struct {
+		name  string
+		suite uint16
+		want  cipherSuiteDetail
+	}{
+		{
+			name:  "RC4",
+			suite: ztls.TLS_RSA_WITH_RC4_128_SHA,
+			want:  cipherSuiteDetail{Name: "TLS_RSA_WITH_RC4_128_SHA", Weak: true, WeakReasons: []string{rc4Reason}},
+		},
+		{
+			name:  "ThreeReasons",
+			suite: 0x0017,
+			want:  cipherSuiteDetail{Name: "TLS_DH_anon_EXPORT_WITH_RC4_40_MD5", Weak: true, WeakReasons: []string{fewBitReason, nullAuthReason, rc4Reason}},
+		},
+		{
+			name:  "3DESBeforeAStrongerSuite",
+			suite: ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			want:  cipherSuiteDetail{Name: "TLS_RSA_WITH_3DES_EDE_CBC_SHA", Weak: true, WeakReasons: []string{sweet32Reason}},
+		},
+		{
+			name:  "NSS",
+			suite: nssCS,
+			want:  cipherSuiteDetail{Name: "SSL_RSA_FIPS_WITH_3DES_EDE_CBC_SHA", Weak: true, WeakReasons: []string{weirdNSSReason}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			suites := []uint16{}
+			want := []cipherSuiteDetail{}
+			for range repeats {
+				suites = append(suites, tc.suite)
+				want = append(want, tc.want)
+			}
+			suites = append(suites, ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305)
+			want = append(want, strong)
+			c := connectZtls(t, &ztls.Config{
+				MaxVersion:   ztls.VersionTLS12,
+				CipherSuites: suites,
+				ForceSuites:  true,
+			})
+			ci := pullClientInfo(c, preCutover)
+			if diff := cmp.Diff(want, ci.GivenCipherSuiteDetails); diff != "" {
+				t.Errorf("GivenCipherSuiteDetails (-want +got):\n%s", diff)
+			}
+			reasons := 0
+			for _, d := range ci.GivenCipherSuiteDetails {
+				reasons += len(d.WeakReasons)
+			}
+			if wantReasons := repeats * len(tc.want.WeakReasons); reasons != wantReasons {
+				t.Errorf("weak reasons in all details: want %d, got %d", wantReasons, reasons)
 			}
 			checkSuiteDetailsAgree(t, ci)
 		})

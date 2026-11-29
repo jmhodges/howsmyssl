@@ -58,9 +58,21 @@ type cipherSuiteDetail struct {
 	// TLS 1.3 ones when the client can finish a TLS 1.3 handshake.
 	ForwardSecret bool `json:"forward_secret"`
 	// Weak is true when the suite is a key of InsecureCipherSuites, and
-	// WeakReasons is its value there.
+	// WeakReasons is its value there, with each reason listed once.
 	Weak        bool     `json:"weak"`
 	WeakReasons []string `json:"weak_reasons"`
+}
+
+// eachOnce returns the strings of list in the order they first appear there,
+// each of them once.
+func eachOnce(list []string) []string {
+	once := []string{}
+	for _, s := range list {
+		if !slices.Contains(once, s) {
+			once = append(once, s)
+		}
+	}
+	return once
 }
 
 const (
@@ -171,11 +183,19 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 	}
 	// The weak marks are filled in after the loop because the Sweet32 reason
 	// depends on the suites that come after a 3DES one.
+	// A suite the client lists more than once gets the same entry each time,
+	// with each of its reasons listed once.
+	reasonsOnce := make(map[string][]string)
 	for i := range d.GivenCipherSuiteDetails {
 		detail := &d.GivenCipherSuiteDetails[i]
 		reasons, weak := d.InsecureCipherSuites[detail.Name]
 		detail.Weak = weak
-		detail.WeakReasons = append([]string{}, reasons...)
+		once, found := reasonsOnce[detail.Name]
+		if !found {
+			once = eachOnce(reasons)
+			reasonsOnce[detail.Name] = once
+		}
+		detail.WeakReasons = append([]string{}, once...)
 	}
 	d.PostQuantumKeyAgreement = false
 	d.GivenNamedGroups = []string{}
