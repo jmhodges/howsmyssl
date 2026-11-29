@@ -392,8 +392,18 @@ type apiHandler struct {
 	allowLogger *slog.Logger
 }
 
+// maxAPIBodyBytes is the most of a request body the API will read. The API
+// takes its two parameters, callback and key, from the query string, but
+// r.FormValue also reads them from a form in the body, so a caller that
+// posts them as a form keeps working. Nothing else in the body is used.
+const maxAPIBodyBytes = 16 << 10
+
 func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	apiRequests.Add(1)
+
+	// Without this limit r.FormValue reads a form of many megabytes into
+	// memory, and writes the files of a larger multipart form to disk.
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
 
 	detectedDomain, ok := ah.oa.Allow(r)
 
