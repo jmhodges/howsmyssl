@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"expvar"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -365,6 +367,108 @@ func TestClientInfoSameEachTimeBuilt(t *testing.T) {
 	for range 5 {
 		if again := pullClientInfo(c); !cmp.Equal(first, again) {
 			t.Errorf("a client info built again for the same connection differs: %s", cmp.Diff(first, again))
+		}
+	}
+}
+
+// bodyWriteRecorder records where each large Write of a response body points,
+// by the connection it was made on. Holding the pointers keeps their slices
+// from being freed and their addresses reused.
+type bodyWriteRecorder struct {
+	http.ResponseWriter
+	record func(*byte)
+}
+
+func (w *bodyWriteRecorder) Write(b []byte) (int, error) {
+	// A callback and the punctuation around the JSON are small. The JSON
+	// is not.
+	if len(b) >= 512 {
+		w.record(unsafe.SliceData(b))
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// TestJSONPWrittenFromSharedJSON checks that the API writes a JSONP response
+// from the JSON rendered once for the connection, with the callback around
+// it, and not from a copy of the JSON made for the request.
+func TestJSONPWrittenFromSharedJSON(t *testing.T) {
+	ama := &atomic.Pointer[allowMaps]{}
+	ama.Store(&allowMaps{
+		AllowTheseDomains: make(map[string]bool),
+		AllowSubdomainsOn: make(map[string]bool),
+		BlockedDomains:    make(map[string]bool),
+	})
+	oa := newOriginAllower(ama, "testhostname", nullLogClient{}, new(expvar.Map).Init(), newTestLogger(t))
+	api := &apiHandler{oa: oa, allowLogger: newTestLogger(t)}
+
+	var mu sync.Mutex
+	writesByAddr := make(map[string]map[*byte]bool)
+	srv := howhttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.ServeHTTP(&bodyWriteRecorder{ResponseWriter: w, record: func(p *byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			if writesByAddr[r.RemoteAddr] == nil {
+				writesByAddr[r.RemoteAddr] = make(map[*byte]bool)
+			}
+			writesByAddr[r.RemoteAddr][p] = true
+		}}, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	get := func(t *testing.T, c *http.Client, path string) (body []byte, contentType string, contentLength int64) {
+		t.Helper()
+		resp, err := c.Get(srv.URL + path)
+		if err != nil {
+			t.Errorf("%s: %s", path, err)
+			return nil, "", 0
+		}
+		defer resp.Body.Close()
+		body, err = io.ReadAll(resp.Body)
+		if err != nil {
+			t.Errorf("%s: reading body: %s", path, err)
+		}
+		if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+			t.Errorf("%s: want status 200 over HTTP/2, got %d over HTTP/%d", path, resp.StatusCode, resp.ProtoMajor)
+		}
+		return body, resp.Header.Get("Content-Type"), resp.ContentLength
+	}
+
+	c := srv.Client()
+	// The first request opens the connection, and the rest reuse it, at
+	// the same time.
+	js, contentType, _ := get(t, c, "/a/check")
+	if contentType != "application/json" || !json.Valid(js) {
+		t.Fatalf("/a/check: want JSON, got %q (%s)", js, contentType)
+	}
+	const callbacks = 20
+	var wg sync.WaitGroup
+	for i := range callbacks {
+		wg.Go(func() {
+			cb := "cb" + strconv.Itoa(i)
+			path := "/a/check?callback=" + cb
+			body, contentType, contentLength := get(t, c, path)
+			want := fmt.Appendf(nil, "%s(%s);", cb, js)
+			if !bytes.Equal(body, want) {
+				t.Errorf("%s: body: want %q, got %q", path, want, body)
+			}
+			if contentType != "application/javascript" {
+				t.Errorf("%s: content type: want application/javascript, got %s", path, contentType)
+			}
+			if contentLength != int64(len(want)) {
+				t.Errorf("%s: Content-Length: want %d, got %d", path, len(want), contentLength)
+			}
+		})
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(writesByAddr) != 1 {
+		t.Fatalf("connections: want 1, got %d", len(writesByAddr))
+	}
+	for addr, writes := range writesByAddr {
+		if len(writes) != 1 {
+			t.Errorf("conn %s: JSON bodies written for 1 JSON and %d JSONP requests: want 1 shared by all, got %d", addr, callbacks, len(writes))
 		}
 	}
 }

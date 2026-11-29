@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"errors"
@@ -359,6 +360,20 @@ func disallowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string
 }
 
 func allowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string, error) {
+	parts, status, contentType, err := allowedRenderJSONParts(r, rep)
+	if err != nil {
+		return nil, 0, contentType, err
+	}
+	if len(parts) == 1 {
+		return parts[0], status, contentType, nil
+	}
+	return bytes.Join(parts, nil), status, contentType, nil
+}
+
+// allowedRenderJSONParts is allowedRenderJSON with the body in the parts to
+// write, in order. One of the parts is the connection's shared JSON itself,
+// so a JSONP callback is put around it without copying it.
+func allowedRenderJSONParts(r *http.Request, rep *connReport) ([][]byte, int, string, error) {
 	callback := r.FormValue("callback")
 	sanitizedCallback := nonAlphaNumeric.ReplaceAll([]byte(callback), []byte(""))
 
@@ -367,10 +382,10 @@ func allowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string, e
 		return nil, 0, htmlContentType, err
 	}
 	if len(sanitizedCallback) > 0 {
-		return fmt.Appendf(nil, "%s(%s);", sanitizedCallback, marshalled), http.StatusOK, "application/javascript", nil
+		return [][]byte{append(sanitizedCallback, '('), marshalled, []byte(");")}, http.StatusOK, "application/javascript", nil
 	}
 
-	return marshalled, http.StatusOK, "application/json", nil
+	return [][]byte{marshalled}, http.StatusOK, "application/json", nil
 }
 
 func handleWeb(w http.ResponseWriter, r *http.Request) {
@@ -412,13 +427,12 @@ func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	detectedDomain, ok := ah.oa.Allow(r)
 
-	renderJSON := allowedRenderJSON
-	if !ok {
-		renderJSON = disallowedRenderJSON
-	}
-
 	ah.allowLogger.InfoContext(r.Context(), "API allowance decision", "detectedDomain", detectedDomain, "allowed", ok, "originHeader", r.Header.Get("Origin"), "referrerHeader", r.Header.Get("Referer"))
-	handleTLSClientInfo(w, r, apiStatuses, renderJSON)
+	if !ok {
+		handleTLSClientInfo(w, r, apiStatuses, disallowedRenderJSON)
+		return
+	}
+	handleTLSClientInfoParts(w, r, apiStatuses, allowedRenderJSONParts)
 }
 
 // reportStats counts what clients offer across the reports that
@@ -427,6 +441,15 @@ func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 var reportStats *clientStats
 
 func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *connReport) ([]byte, int, string, error)) {
+	handleTLSClientInfoParts(w, r, statuses, func(r *http.Request, rep *connReport) ([][]byte, int, string, error) {
+		bs, status, contentType, err := render(r, rep)
+		return [][]byte{bs}, status, contentType, err
+	})
+}
+
+// handleTLSClientInfoParts is handleTLSClientInfo for a render that returns
+// the body as the parts to write, in order.
+func handleTLSClientInfoParts(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *connReport) ([][]byte, int, string, error)) {
 	// Instead of using w.(http.Hijacker).Hijack to pull the underlying
 	// connection, we grab the one we smuggled into the context for this
 	// request. We do this smuggling instead of using http.Hijcker.Hijack to
@@ -443,20 +466,27 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 	if reportStats != nil {
 		reportStats.observe(tc.ConnectionState(), rep.info.Rating)
 	}
-	bs, status, contentType, err := render(r, rep)
+	parts, status, contentType, err := render(r, rep)
 	if err != nil {
 		log.Printf("handleTLSClientInfo: unable to execute render: %s\n", err)
 		response500(w, r)
 		return
 	}
 	defaultResponseHeaders(w.Header(), r, contentType)
-	contentLength := int64(len(bs))
+	contentLength := int64(0)
+	for _, bs := range parts {
+		contentLength += int64(len(bs))
+	}
 	// We set Content-Length here to stay backwards compatiable with some
 	// clients who wouldn't be able to handle a `Transfer-Encoding: chunked`
 	// response. The Go http server won't automatically add it over a few KB.
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	w.WriteHeader(status)
-	w.Write(bs)
+	for _, bs := range parts {
+		if _, err := w.Write(bs); err != nil {
+			return
+		}
+	}
 }
 
 func defaultResponseHeaders(h http.Header, _r *http.Request, contentType string) {
