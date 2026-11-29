@@ -156,6 +156,35 @@ func TestDeprecatedKeyExchangeSuitesReported(t *testing.T) {
 	}
 }
 
+// A client that repeats a suite in its hello gets that suite named once, at
+// the place it was first offered.
+func TestDeprecatedKeyExchangeSuitesReportedOnce(t *testing.T) {
+	clientConf := &ztls.Config{
+		MaxVersion: ztls.VersionTLS12,
+		CipherSuites: []uint16{
+			ztls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+			ztls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			ztls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+			ztls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+			ztls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+			ztls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+		},
+		ForceSuites: true,
+	}
+	c := connectZtls(t, clientConf)
+	ci := pullClientInfo(c, preCutover)
+	if got := len(c.ConnectionState().ClientCipherSuites); got != len(clientConf.CipherSuites) {
+		t.Fatalf("the hello should carry all %d suites, repeats included, but the server saw %d", len(clientConf.CipherSuites), got)
+	}
+	want := []string{
+		"TLS_DHE_RSA_WITH_AES_128_GCM_SHA256",
+		"TLS_RSA_WITH_AES_128_GCM_SHA256",
+	}
+	if !cmp.Equal(want, ci.DeprecatedKeyExchangeSuites) {
+		t.Errorf("deprecated key exchange suites: want %v, got %v", want, ci.DeprecatedKeyExchangeSuites)
+	}
+}
+
 func TestIndexDeprecatedKeyExchange(t *testing.T) {
 	tmpl := loadIndex()
 	tests := []struct {

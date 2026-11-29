@@ -1,5 +1,7 @@
 package main
 
+import "slices"
+
 // Cipher suites whose TLS 1.2 key exchange is deprecated. IANA's TLS Cipher
 // Suites registry marks each of these "D" (discouraged: SHOULD NOT or MUST NOT
 // be used) and cites RFC 10015 for it. The families are plain RSA key
@@ -243,12 +245,13 @@ var deprecatedKeyExchangeSuites = map[uint16]string{
 }
 
 // deprecatedKeyExchangeSuitesOffered returns the names of the offered cipher
-// suites in deprecatedKeyExchangeSuites, in the order the client sent them. It
-// always returns a non-nil slice so JSON output renders [] rather than null.
+// suites in deprecatedKeyExchangeSuites, in the order the client sent them. A
+// suite the client repeats is named once, where it first appears. It always
+// returns a non-nil slice so JSON output renders [] rather than null.
 func deprecatedKeyExchangeSuitesOffered(suites []uint16) []string {
 	out := []string{}
 	for _, ci := range suites {
-		if name, found := deprecatedKeyExchangeSuites[ci]; found {
+		if name, found := deprecatedKeyExchangeSuites[ci]; found && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
 	}
