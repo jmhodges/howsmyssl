@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -31,10 +32,17 @@ func checkSuiteDetailsAgree(t *testing.T, ci *clientInfo) {
 			t.Errorf("%s: weak reasons: want %v, got %v", d.Name, want, d.WeakReasons)
 		}
 	}
-	if !cmp.Equal(append([]string{}, ci.GivenCipherSuites...), names) {
-		t.Errorf("detail names: want %v, got %v", ci.GivenCipherSuites, names)
+	withDetails := ci.GivenCipherSuites[:min(len(ci.GivenCipherSuites), maxGivenCipherSuiteDetails)]
+	if !cmp.Equal(append([]string{}, withDetails...), names) {
+		t.Errorf("detail names: want %v, got %v", withDetails, names)
 	}
-	if anyForwardSecret != ci.EphemeralKeysSupported {
+	if len(ci.GivenCipherSuites) > maxGivenCipherSuiteDetails {
+		// The suite that makes EphemeralKeysSupported true may be one of
+		// those past the last entry.
+		if anyForwardSecret && !ci.EphemeralKeysSupported {
+			t.Errorf("a suite is marked forward secret, but EphemeralKeysSupported is false")
+		}
+	} else if anyForwardSecret != ci.EphemeralKeysSupported {
 		t.Errorf("a suite is marked forward secret: %t, but EphemeralKeysSupported is %t", anyForwardSecret, ci.EphemeralKeysSupported)
 	}
 }
@@ -264,6 +272,76 @@ func TestCipherSuiteDetailsJSONShape(t *testing.T) {
 		t.Errorf("JSON: want it to contain %s, got %s", want, b)
 	}
 }
+
+// A client can list over 32,000 cipher suites. It gets details for the first
+// maxGivenCipherSuiteDetails of them, exactly the entries it would get if the
+// list ended there, and every suite is still named in GivenCipherSuites and
+// on the page.
+func TestCipherSuiteDetailsStopAtMax(t *testing.T) {
+	// RC4 (weak), a forward secret suite, a TLS 1.3 suite, plain RSA, and an
+	// unknown suite, over and over, so that every kind of entry is on both
+	// sides of the last one.
+	kinds := []uint16{
+		ztls.TLS_RSA_WITH_RC4_128_SHA,
+		ztls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		0x1301,
+		0x009c,
+		0xbeef,
+	}
+	report := func(n int) *clientInfo {
+		suites := []uint16{}
+		for i := range n {
+			suites = append(suites, kinds[i%len(kinds)])
+		}
+		c := connectZtls(t, &ztls.Config{
+			MaxVersion:   ztls.VersionTLS12,
+			CipherSuites: suites,
+			ForceSuites:  true,
+		})
+		return pullClientInfo(c, preCutover)
+	}
+	const max = maxGivenCipherSuiteDetails
+	atMax := report(max)
+	if len(atMax.GivenCipherSuiteDetails) != max {
+		t.Fatalf("details for %d suites: want %d, got %d", max, max, len(atMax.GivenCipherSuiteDetails))
+	}
+	// 32,000 suites is about as many as fit in one ClientHello.
+	for _, n := range []int{2, max - 1, max, max + 1, 2 * max, 32000} {
+		ci := report(n)
+		if len(ci.GivenCipherSuites) != n {
+			t.Errorf("%d suites: GivenCipherSuites has %d", n, len(ci.GivenCipherSuites))
+		}
+		want := atMax.GivenCipherSuiteDetails[:min(n, max)]
+		if diff := cmp.Diff(want, ci.GivenCipherSuiteDetails); diff != "" {
+			t.Errorf("%d suites: GivenCipherSuiteDetails (-want +got):\n%s", n, diff)
+		}
+		if got, want := len(ci.GivenCipherSuitesWithoutDetails()), max0(n-max); got != want {
+			t.Errorf("%d suites: suites without details: want %d, got %d", n, want, got)
+		}
+		checkSuiteDetailsAgree(t, ci)
+
+		b := new(bytes.Buffer)
+		if err := loadIndex().Execute(b, ci); err != nil {
+			t.Fatalf("%d suites: Execute: %s", n, err)
+		}
+		page := b.String()
+		// Every suite is listed once in the section, marked or not.
+		_, section, _ := strings.Cut(page, "<h2>Given Cipher Suites</h2>")
+		section, _, _ = strings.Cut(section, "</ul>")
+		if got := strings.Count(section, "<li>"); got != n {
+			t.Errorf("%d suites: the page lists %d", n, got)
+		}
+		if got := strings.Count(section, `class="suite-mark bad"`); got != (min(n, max)+4)/5 {
+			t.Errorf("%d suites: the page marks %d suites Weak, want %d", n, got, (min(n, max)+4)/5)
+		}
+		note := "Only the first " + strconv.Itoa(max) + " can have\n                marks. The other " + strconv.Itoa(n-max) + " are listed without them"
+		if got := strings.Contains(page, note); got != (n > max) {
+			t.Errorf("%d suites: the page says some suites have no marks: %t, want %t", n, got, n > max)
+		}
+	}
+}
+
+func max0(n int) int { return max(n, 0) }
 
 func TestIndexShowsCipherSuiteMarks(t *testing.T) {
 	ci := &clientInfo{

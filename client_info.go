@@ -63,6 +63,21 @@ type cipherSuiteDetail struct {
 	WeakReasons []string `json:"weak_reasons"`
 }
 
+// maxGivenCipherSuiteDetails is the most entries GivenCipherSuiteDetails
+// has. A cipher suite list can hold over 32,000 suites, far more than any
+// client has reason to send, and an entry here is several times the size of
+// a name in GivenCipherSuites, so the details stop where no known client's
+// list reaches. GivenCipherSuites still names every suite.
+const maxGivenCipherSuiteDetails = 128
+
+// GivenCipherSuitesWithoutDetails returns the entries of GivenCipherSuites
+// that come after the last one with an entry in GivenCipherSuiteDetails. It
+// is empty unless the client listed more than maxGivenCipherSuiteDetails
+// suites. The page lists these without marks.
+func (d *clientInfo) GivenCipherSuitesWithoutDetails() []string {
+	return d.GivenCipherSuites[min(len(d.GivenCipherSuiteDetails), len(d.GivenCipherSuites)):]
+}
+
 // eachOnce returns the strings of list in the order they first appear there,
 // each of them once.
 func eachOnce(list []string) []string {
@@ -168,7 +183,9 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 			}
 		}
 		d.GivenCipherSuites = append(d.GivenCipherSuites, s)
-		d.GivenCipherSuiteDetails = append(d.GivenCipherSuiteDetails, cipherSuiteDetail{Name: s, ForwardSecret: forwardSecret})
+		if len(d.GivenCipherSuiteDetails) < maxGivenCipherSuiteDetails {
+			d.GivenCipherSuiteDetails = append(d.GivenCipherSuiteDetails, cipherSuiteDetail{Name: s, ForwardSecret: forwardSecret})
+		}
 	}
 	// TLS 1.3 cipher suite names carry no key exchange, so the "DHE_" check
 	// above never matches them. Every TLS 1.3 handshake a client can get
@@ -177,6 +194,10 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 		d.EphemeralKeysSupported = true
 		for i, ci := range st.ClientCipherSuites {
 			if tls13Suites[ci] {
+				if i >= len(d.GivenCipherSuiteDetails) {
+					// Past the last entry: see maxGivenCipherSuiteDetails.
+					break
+				}
 				d.GivenCipherSuiteDetails[i].ForwardSecret = true
 			}
 		}

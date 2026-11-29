@@ -134,8 +134,10 @@
             returned may contain HTML escaped text.</p>
 
           <p><code>given_cipher_suite_details</code> has one entry for each
-            entry of <code>given_cipher_suites</code>, in the same
-            order. <code>forward_secret</code> is true for the suites
+            of the first 128 entries of <code>given_cipher_suites</code>, in
+            the same order. A client that lists more cipher suites than that
+            gets details for the first 128 only; every suite is still named
+            in <code>given_cipher_suites</code>. <code>forward_secret</code> is true for the suites
             that make <code>ephemeral_keys_supported</code> true,
             and <code>weak</code> is true for the suites
             in <code>insecure_cipher_suites</code>,
