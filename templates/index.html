@@ -151,7 +151,12 @@
                 A Go program also needs the <code>go</code> line in its
                 <code>go.mod</code> to say <code>go 1.24</code> or later. With
                 an older <code>go</code> line, Go turns post-quantum key
-                agreement off, even on the newest Go toolchain.
+                agreement off, even on the newest Go toolchain. A Go program
+                built in GOPATH mode, with no <code>go.mod</code> at all, gets
+                Go 1.20's defaults and so no post-quantum key agreement either.
+                Run <code>go mod init</code> to give it one, or put
+                <code>//go:debug tlsmlkem=1</code> above its
+                <code>package main</code> line.
               </p>
               {{end}}
               <p><a href="/s/about.html/#post-quantum-key-agreement">Learn More</a></p>

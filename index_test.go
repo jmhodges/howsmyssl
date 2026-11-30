@@ -72,6 +72,9 @@ func TestIndexPostQuantumFix(t *testing.T) {
 			if gotFix && !strings.Contains(body, "<code>go 1.24</code>") {
 				t.Errorf("post-quantum fix paragraph is missing the go.mod advice")
 			}
+			if gotFix && !strings.Contains(body, "<code>//go:debug tlsmlkem=1</code>") {
+				t.Errorf("post-quantum fix paragraph is missing the advice for Go programs with no go.mod")
+			}
 		})
 	}
 }
