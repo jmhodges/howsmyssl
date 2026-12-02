@@ -20,7 +20,7 @@ RUN go build \
 # Debian slim with ca-certificates already baked in (rather than distroless
 # static) so the shell can expand the environment variables passed to the
 # command below, and so the Google Cloud Logging TLS calls can verify certs.
-FROM cacertsfriend/ca-certs-images:debian-13-slim@sha256:5d9ecc5ae808badb743b51f21c2d872aedcc249910cbf68b8a883537007bb007
+FROM cacertsfriend/ca-certs-images:debian-13-slim@sha256:371a194bf372c188cad42bc8efc1e6a822acfcd9b1cf591f759d22f7c5d1118e
 
 RUN useradd --uid 10001 --no-create-home app
 
