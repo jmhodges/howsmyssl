@@ -59,6 +59,12 @@ spec:
           imagePullPolicy: IfNotPresent
           env:
             # Consumed by the Dockerfile ENTRYPOINT as
+            # -clientStatsInterval=$CLIENT_STATS_INTERVAL: every 5 minutes each
+            # pod writes rounded counts of the TLS features clients offered
+            # (clientStats lines on stdout). Remove this to turn them off.
+            - name: CLIENT_STATS_INTERVAL
+              value: 5m
+            # Consumed by the Dockerfile ENTRYPOINT as
             # -acmeRedirect=$ACME_REDIRECT_URL
             - name: ACME_REDIRECT_URL
               value: http://le.somethingsimilar.com/
