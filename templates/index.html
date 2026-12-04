@@ -294,10 +294,20 @@
               <p>The cipher suites your client said it supports, in the order it
                 sent them, are:</p>
               <ul>
-                {{range .GivenCipherSuites}}
+                {{range .GivenCipherSuiteDetails}}
+                <li>{{.Name}}{{if .ForwardSecret}} <span class="suite-mark okay">Forward Secrecy</span>{{end}}{{if .Weak}} <span class="suite-mark bad" title="This cipher suite {{sentence .WeakReasons}}">Weak</span>{{end}}</li>
+                {{end}}{{range .GivenCipherSuitesWithoutDetails}}
                 <li>{{.}}</li>
                 {{end}}
-              </ul>
+              </ul>{{with .GivenCipherSuitesWithoutDetails}}
+              <p>Your client listed more cipher suites than this page marks.
+                Only the first {{len $.GivenCipherSuiteDetails}} can have
+                marks. The other {{len .}} are listed without them, whatever
+                they are.</p>{{end}}
+              <p>Suites marked Forward Secrecy use ephemeral keys. Suites
+                marked Weak are the ones listed as insecure above. The marks
+                repeat what the sections above found, and don't change your
+                rating.</p>
               <p><a href="/s/about.html/#given-cipher-suites">Learn More</a></p>
             </section>
             <section>

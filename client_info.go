@@ -29,6 +29,7 @@ var (
 
 type clientInfo struct {
 	GivenCipherSuites              []string            `json:"given_cipher_suites"`
+	GivenCipherSuiteDetails        []cipherSuiteDetail `json:"given_cipher_suite_details"`
 	GivenNamedGroups               []string            `json:"given_named_groups"`
 	GivenSignatureAlgorithms       []string            `json:"given_signature_algorithms"`
 	PostQuantumKeyAgreement        bool                `json:"post_quantum_key_agreement"`
@@ -45,6 +46,48 @@ type clientInfo struct {
 	TLS12BadCutoverPassed          bool                `json:"-"`
 	NoPQImprovableCutoverPassed    bool                `json:"-"`
 	NoPQBadCutoverPassed           bool                `json:"-"`
+}
+
+// cipherSuiteDetail is one entry of GivenCipherSuites with the marks
+// howsmyssl gives it. The marks only report what the rating already used:
+// they never change it.
+type cipherSuiteDetail struct {
+	Name string `json:"name"`
+	// ForwardSecret is true for the suites that make EphemeralKeysSupported
+	// true: the ones with an ephemeral key exchange in their name, and the
+	// TLS 1.3 ones when the client can finish a TLS 1.3 handshake.
+	ForwardSecret bool `json:"forward_secret"`
+	// Weak is true when the suite is a key of InsecureCipherSuites, and
+	// WeakReasons is its value there, with each reason listed once.
+	Weak        bool     `json:"weak"`
+	WeakReasons []string `json:"weak_reasons"`
+}
+
+// maxGivenCipherSuiteDetails is the most entries GivenCipherSuiteDetails
+// has. A cipher suite list can hold over 32,000 suites, far more than any
+// client has reason to send, and an entry here is several times the size of
+// a name in GivenCipherSuites, so the details stop where no known client's
+// list reaches. GivenCipherSuites still names every suite.
+const maxGivenCipherSuiteDetails = 128
+
+// GivenCipherSuitesWithoutDetails returns the entries of GivenCipherSuites
+// that come after the last one with an entry in GivenCipherSuiteDetails. It
+// is empty unless the client listed more than maxGivenCipherSuiteDetails
+// suites. The page lists these without marks.
+func (d *clientInfo) GivenCipherSuitesWithoutDetails() []string {
+	return d.GivenCipherSuites[min(len(d.GivenCipherSuiteDetails), len(d.GivenCipherSuites)):]
+}
+
+// eachOnce returns the strings of list in the order they first appear there,
+// each of them once.
+func eachOnce(list []string) []string {
+	once := []string{}
+	for _, s := range list {
+		if !slices.Contains(once, s) {
+			once = append(once, s)
+		}
+	}
+	return once
 }
 
 const (
@@ -87,7 +130,10 @@ var actualSupportedVersions = map[uint16]string{
 }
 
 func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
-	d := &clientInfo{InsecureCipherSuites: make(map[string][]string)}
+	d := &clientInfo{
+		GivenCipherSuiteDetails: []cipherSuiteDetail{},
+		InsecureCipherSuites:    make(map[string][]string),
+	}
 
 	st := c.ConnectionState()
 	if !st.HandshakeComplete {
@@ -96,9 +142,11 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 	var sweet32Seen []string
 	for _, ci := range st.ClientCipherSuites {
 		s, found := allCipherSuites[ci]
+		forwardSecret := false
 		if found {
 			if strings.Contains(s, "DHE_") {
 				d.EphemeralKeysSupported = true
+				forwardSecret = true
 			}
 			if cbcSuites[ci] && st.Version <= tls.VersionTLS10 {
 				d.BEASTVuln = !st.NMinusOneRecordSplittingDetected
@@ -135,12 +183,40 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 			}
 		}
 		d.GivenCipherSuites = append(d.GivenCipherSuites, s)
+		if len(d.GivenCipherSuiteDetails) < maxGivenCipherSuiteDetails {
+			d.GivenCipherSuiteDetails = append(d.GivenCipherSuiteDetails, cipherSuiteDetail{Name: s, ForwardSecret: forwardSecret})
+		}
 	}
 	// TLS 1.3 cipher suite names carry no key exchange, so the "DHE_" check
 	// above never matches them. Every TLS 1.3 handshake a client can get
 	// from a server it has no pre-shared key with is (EC)DHE.
 	if offersTLS13Handshake(st.ClientCipherSuites, st.SupportedVersions) {
 		d.EphemeralKeysSupported = true
+		for i, ci := range st.ClientCipherSuites {
+			if tls13Suites[ci] {
+				if i >= len(d.GivenCipherSuiteDetails) {
+					// Past the last entry: see maxGivenCipherSuiteDetails.
+					break
+				}
+				d.GivenCipherSuiteDetails[i].ForwardSecret = true
+			}
+		}
+	}
+	// The weak marks are filled in after the loop because the Sweet32 reason
+	// depends on the suites that come after a 3DES one.
+	// A suite the client lists more than once gets the same entry each time,
+	// with each of its reasons listed once.
+	reasonsOnce := make(map[string][]string)
+	for i := range d.GivenCipherSuiteDetails {
+		detail := &d.GivenCipherSuiteDetails[i]
+		reasons, weak := d.InsecureCipherSuites[detail.Name]
+		detail.Weak = weak
+		once, found := reasonsOnce[detail.Name]
+		if !found {
+			once = eachOnce(reasons)
+			reasonsOnce[detail.Name] = once
+		}
+		detail.WeakReasons = append([]string{}, once...)
 	}
 	d.PostQuantumKeyAgreement = false
 	d.GivenNamedGroups = []string{}
