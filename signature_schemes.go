@@ -1,14 +1,17 @@
 package main
 
-// All signature schemes in the TLS SignatureScheme registry.
+// All signature schemes in the TLS SignatureScheme registry, and the TLS 1.2
+// hash and signature pairs that registry reserves without naming (see "TLS 1.2
+// hash and signature pairs" below).
 // See https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-signaturescheme
 //
 // Both signature_algorithms (extension 13) and signature_algorithms_cert
 // (extension 50) draw values from this same registry, so a single map could
 // serve both.
 //
-// This list was last updated on 2026-11-23, against the registry as IANA last
-// updated it on 2026-11-05.
+// This list was last updated on 2026-12-05, against the registry, and the TLS
+// HashAlgorithm and TLS SignatureAlgorithm registries, as IANA last updated
+// them on 2026-11-05.
 var allSignatureSchemes = map[uint16]string{
 	// RSASSA-PKCS1-v1_5 algorithms.
 	0x0201: "rsa_pkcs1_sha1",
@@ -21,6 +24,29 @@ var allSignatureSchemes = map[uint16]string{
 	0x0403: "ecdsa_secp256r1_sha256",
 	0x0503: "ecdsa_secp384r1_sha384",
 	0x0603: "ecdsa_secp521r1_sha512",
+
+	// TLS 1.2 hash and signature pairs. A TLS 1.2 client's value is a pair: a
+	// TLS HashAlgorithm in the high byte and a TLS SignatureAlgorithm in the
+	// low byte, as in rsa_pkcs1_sha1 (sha1 is 2, rsa is 1) above. The
+	// SignatureScheme registry marks these ten "Reserved for backward
+	// compatibility" and gives them no names, but clients still send them:
+	// OpenJDK 21's defaults offer dsa_sha256 and the three sha224 pairs. So these
+	// names are ours, not the registry's: the two older registries' names
+	// for the halves, joined the way the registry joins rsa_pkcs1_sha1 and
+	// ecdsa_sha1. With the rows above, every pairing of md5, sha1, sha224,
+	// sha256, sha384 and sha512 with rsa, dsa and ecdsa has a name.
+	// See https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-18
+	// and https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-16
+	0x0101: "rsa_pkcs1_md5",
+	0x0102: "dsa_md5",
+	0x0103: "ecdsa_md5",
+	0x0202: "dsa_sha1",
+	0x0301: "rsa_pkcs1_sha224",
+	0x0302: "dsa_sha224",
+	0x0303: "ecdsa_sha224",
+	0x0402: "dsa_sha256",
+	0x0502: "dsa_sha384",
+	0x0602: "dsa_sha512",
 
 	// Legacy RSASSA-PKCS1-v1_5 code points for TLS 1.3 (RFC 9963).
 	0x0420: "rsa_pkcs1_sha256_legacy",
