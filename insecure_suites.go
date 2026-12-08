@@ -172,6 +172,7 @@ var rc4CipherSuites = map[string]bool{
 	"TLS_RSA_EXPORT1024_WITH_RC4_56_SHA":     true,
 	"TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA": true,
 	"TLS_DHE_DSS_WITH_RC4_128_SHA":           true,
+	"TLS_RSA_EXPORT1024_WITH_RC4_56_MD5":     true,
 }
 
 var sweet32CipherSuites = map[string]bool{
