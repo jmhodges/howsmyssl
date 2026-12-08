@@ -226,6 +226,10 @@ func effectiveDomain(str string) (string, string, error) {
 	h2, _, err := net.SplitHostPort(host)
 	if err == nil {
 		host = h2
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		// An IPv6 address with no port after it, as in "http://[::1]/".
+		// SplitHostPort only takes the brackets off when there is a port.
+		host = host[1 : len(host)-1]
 	}
 	ip := net.ParseIP(host)
 	if ip != nil {
