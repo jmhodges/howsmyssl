@@ -869,6 +869,13 @@ func init() {
 	rootCAZtls = zcerts[0]
 }
 
+// tlsTestHandshakeTimeout bounds the dial plus TLS handshake in connect and
+// connectZtls, and their wait for the server side's answer. It's generous
+// because a loaded or shared CI machine can stall a handshake for far longer
+// than the few milliseconds it usually takes, and a slow handshake isn't a
+// fault in howsmyssl. A broken one still fails within this bound.
+const tlsTestHandshakeTimeout = 5 * time.Second
+
 func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 	clientConf.ServerName = "localhost"
 
@@ -893,8 +900,10 @@ func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 		recv []byte
 		conn *howhttp.Conn
 	}
-	ch := make(chan connRes)
-	errCh := make(chan error)
+	// Buffered so the server goroutine can always finish, even after the
+	// client side has already failed the test.
+	ch := make(chan connRes, 1)
+	errCh := make(chan error, 1)
 	go func() {
 		c, err := li.Accept()
 		if err != nil {
@@ -908,21 +917,15 @@ func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 		tc := c.(*howhttp.Conn)
 		ch <- connRes{recv: b, conn: tc}
 	}()
-	var c *tls.Conn
-	for i := range 10 {
-		d := &net.Dialer{
-			Timeout: 500 * time.Millisecond,
-		}
-		c, err = tls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
-		if err == nil {
-			break
-		} else {
-			t.Logf("unable to connect on attempt %d: %s", i, err)
-			time.Sleep(100 * time.Millisecond)
-		}
+	// One dial, no retries: the server side accepts only once, so a retry
+	// after a slow handshake could only ever see a closed listener.
+	d := &net.Dialer{
+		Timeout: tlsTestHandshakeTimeout,
 	}
+	c, err := tls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
 	if err != nil {
 		logErrFromServer(t, errCh)
+		li.Close()
 		t.Fatalf("Dial: %s", err)
 	}
 	defer c.Close()
@@ -940,7 +943,7 @@ func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 		if !bytes.Equal(cr.recv, sent) {
 			t.Fatalf("expected bytes %#v, got %#v", string(sent), string(cr.recv))
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(tlsTestHandshakeTimeout):
 		t.Fatalf("timed out")
 	}
 	return cr.conn.Conn
@@ -967,8 +970,10 @@ func connectZtls(t *testing.T, clientConf *ztls.Config) *tls.Conn {
 		recv []byte
 		conn *howhttp.Conn
 	}
-	ch := make(chan connRes)
-	errCh := make(chan error)
+	// Buffered so the server goroutine can always finish, even after the
+	// client side has already failed the test.
+	ch := make(chan connRes, 1)
+	errCh := make(chan error, 1)
 	go func() {
 		c, err := li.Accept()
 		if err != nil {
@@ -982,21 +987,15 @@ func connectZtls(t *testing.T, clientConf *ztls.Config) *tls.Conn {
 		tc := c.(*howhttp.Conn)
 		ch <- connRes{recv: b, conn: tc}
 	}()
-	var c *ztls.Conn
-	for i := range 10 {
-		d := &net.Dialer{
-			Timeout: 500 * time.Millisecond,
-		}
-		c, err = ztls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
-		if err == nil {
-			break
-		} else {
-			t.Logf("unable to connect on attempt %d: %s", i, err)
-			time.Sleep(100 * time.Millisecond)
-		}
+	// One dial, no retries: the server side accepts only once, so a retry
+	// after a slow handshake could only ever see a closed listener.
+	d := &net.Dialer{
+		Timeout: tlsTestHandshakeTimeout,
 	}
+	c, err := ztls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
 	if err != nil {
 		logErrFromServer(t, errCh)
+		li.Close()
 		t.Fatalf("Dial: %s", err)
 	}
 	defer c.Close()
@@ -1014,7 +1013,7 @@ func connectZtls(t *testing.T, clientConf *ztls.Config) *tls.Conn {
 		if !bytes.Equal(cr.recv, sent) {
 			t.Fatalf("expected bytes %#v, got %#v", string(sent), string(cr.recv))
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(tlsTestHandshakeTimeout):
 		t.Fatalf("timed out")
 	}
 	return cr.conn.Conn
