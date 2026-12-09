@@ -88,8 +88,6 @@ func TestAPIDoesNotReadLargeBodies(t *testing.T) {
 	// mime/multipart writes the files of a large form into os.TempDir.
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-	bodyReads := make(chan int64, 1)
-	srv := newAPIBodyTestServer(t, bodyReads)
 
 	const bodySize = 48 << 20
 	// A server that reads the body takes all of a form, or 10MB of a
@@ -132,6 +130,10 @@ func TestAPIDoesNotReadLargeBodies(t *testing.T) {
 			"urlencoded": urlencodedBody,
 		} {
 			t.Run(proto+"-"+name, func(t *testing.T) {
+				// A server and channel of its own, so a count can't carry
+				// over from another case.
+				bodyReads := make(chan int64, 1)
+				srv := newAPIBodyTestServer(t, bodyReads)
 				c := apiBodyTestClient(srv, proto)
 				body, contentType := makeBody()
 				sent := &atomic.Int64{}
@@ -159,6 +161,12 @@ func TestAPIDoesNotReadLargeBodies(t *testing.T) {
 				case n := <-bodyReads:
 					if n > maxRead {
 						t.Errorf("the server's handlers read %d bytes of a %d byte body, want no more than %d", n, bodySize, maxRead)
+					}
+					// The handlers read up to the API's limit before they
+					// stop, so a smaller count means the bytes went
+					// uncounted and the bound above checked nothing.
+					if n < maxAPIBodyBytes {
+						t.Errorf("the server's handlers read %d bytes of a %d byte body, want at least the API's limit, %d", n, bodySize, maxAPIBodyBytes)
 					}
 				case <-time.After(10 * time.Second):
 					t.Fatalf("the server's handlers didn't finish the request")
