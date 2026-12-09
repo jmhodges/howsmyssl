@@ -2,9 +2,15 @@ package howhttp_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	origtls "crypto/tls"
+	"crypto/x509"
 	"errors"
 	"expvar"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"sync"
@@ -14,6 +20,7 @@ import (
 
 	"github.com/jmhodges/howsmyssl/howhttp"
 	howhttptest "github.com/jmhodges/howsmyssl/howhttp/httptest"
+	tls1274 "github.com/jmhodges/howsmyssl/tls1274"
 )
 
 var noopHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
@@ -241,6 +248,133 @@ func TestServer_ConcurrentServeBothReturn(t *testing.T) {
 			t.Errorf("Serve #%d returned %v, want ErrServerClosed", i, err)
 		}
 	}
+}
+
+// serveBlockWindow is how long TestServer_ServeBlocksUntilShutdown watches
+// Serve, after serving requests, for an early return.
+const serveBlockWindow = 250 * time.Millisecond
+
+// TestServer_ServeBlocksUntilShutdown checks Serve's contract on purpose:
+// Serve keeps running while the server is up and handling connections, and
+// returns http.ErrServerClosed only after Shutdown. The Serve/Shutdown tests
+// above rely on that, but none of them would notice a Serve that returns
+// early.
+func TestServer_ServeBlocksUntilShutdown(t *testing.T) {
+	hs, serving, client, url := newTLSServingSignalServer(t)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve() }()
+	waitServing(t, serving)
+
+	notReturned := func(when string) {
+		t.Helper()
+		select {
+		case err := <-serveErr:
+			t.Fatalf("Serve returned %v %s, before Shutdown was called", err, when)
+		default:
+		}
+	}
+
+	// Each request takes a new connection through the accept loop, a TLS
+	// handshake and the HTTP/1.1 server, so Serve has to stay up through real
+	// traffic, not only an idle listener.
+	const requests = 5
+	for i := range requests {
+		res, err := client.Get(url)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("request %d: status %d, want %d", i, res.StatusCode, http.StatusOK)
+		}
+		notReturned("while serving requests")
+	}
+
+	// Nothing signals that Serve has not returned, so the last check is a
+	// bounded wait: it catches a Serve that returns on its own shortly after
+	// starting or after its last connection.
+	select {
+	case err := <-serveErr:
+		t.Fatalf("Serve returned %v after serving %d requests, before Shutdown was called", err, requests)
+	case <-time.After(serveBlockWindow):
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := hs.Shutdown(ctx); err != nil {
+		t.Errorf("Shutdown: %v", err)
+	}
+
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v after Shutdown, want http.ErrServerClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return within 2s after Shutdown")
+	}
+}
+
+// newTLSServingSignalServer is newServingSignalServer over a real TLS
+// listener with a fresh self-signed certificate, so the test can send
+// requests through it. It returns the unstarted server, the channel that is
+// closed once Serve has started the accept loop, an HTTP/1.1 client that
+// trusts the server and uses a new connection for each request, and the
+// server's URL.
+func newTLSServingSignalServer(t *testing.T) (*howhttp.Server, <-chan struct{}, *http.Client, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		t.Fatalf("x509.ParseCertificate: %v", err)
+	}
+
+	nl, err := tls1274.Listen("tcp", "127.0.0.1:0", &tls1274.Config{
+		Certificates: []tls1274.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: key, Leaf: leaf}},
+		NextProtos:   []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatalf("tls1274.Listen: %v", err)
+	}
+	li := &acceptSignalListener{
+		Listener: howhttp.NewListener(nl, new(expvar.Map).Init()),
+		entered:  make(chan struct{}),
+	}
+	hs, err := howhttp.NewServer(li, noopHandler)
+	if err != nil {
+		li.Close()
+		t.Fatalf("howhttp.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = hs.Close() })
+
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig:   &origtls.Config{RootCAs: roots, ServerName: "127.0.0.1"},
+			DisableKeepAlives: true,
+		},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return hs, li.entered, client, "https://" + li.Addr().String() + "/"
 }
 
 func TestServer_RegisterOnShutdown(t *testing.T) {
