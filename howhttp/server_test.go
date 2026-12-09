@@ -3,6 +3,7 @@ package howhttp_test
 import (
 	"context"
 	"errors"
+	"expvar"
 	"io"
 	"net"
 	"net/http"
@@ -88,18 +89,64 @@ func TestServer_DoubleShutdown(t *testing.T) {
 	}
 }
 
-func TestServer_ServeReturnsErrServerClosed(t *testing.T) {
-	hs := howhttptest.NewUnstartedServer(noopHandler)
+// acceptSignalListener wraps a listener and closes entered the first time
+// Accept is called. Only the accept loop that Serve starts calls Accept, so
+// once entered is closed, Serve has won its race with Shutdown and Close: a
+// Shutdown after that goes down the post-Serve path, not the pre-Serve
+// shortcut.
+type acceptSignalListener struct {
+	net.Listener
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (l *acceptSignalListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.entered) })
+	return l.Listener.Accept()
+}
+
+// newServingSignalServer returns an unstarted server, like
+// howhttptest.NewUnstartedServer, and a channel that is closed once Serve has
+// started the accept loop.
+func newServingSignalServer(t *testing.T) (*howhttp.Server, <-chan struct{}) {
+	t.Helper()
+	nl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	li := &acceptSignalListener{
+		Listener: howhttp.NewListener(nl, new(expvar.Map).Init()),
+		entered:  make(chan struct{}),
+	}
+	hs, err := howhttp.NewServer(li, noopHandler)
+	if err != nil {
+		li.Close()
+		t.Fatalf("howhttp.NewServer: %v", err)
+	}
 	t.Cleanup(func() { _ = hs.Close() })
+	return hs, li.entered
+}
+
+// waitServing waits until Serve has started the accept loop.
+func waitServing(t *testing.T, serving <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-serving:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not start accepting connections")
+	}
+}
+
+func TestServer_ServeReturnsErrServerClosed(t *testing.T) {
+	hs, serving := newServingSignalServer(t)
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve() }()
 
-	// Give Serve a moment to actually enter the loop. Not strictly
-	// required for correctness (Shutdown handles either order) but makes
-	// the test exercise the post-Serve path rather than the pre-Serve
-	// shortcut.
-	time.Sleep(50 * time.Millisecond)
+	// Wait for Serve to enter the accept loop, so the test exercises the
+	// post-Serve path rather than the pre-Serve shortcut. A sleep here
+	// loses the race to Shutdown on a loaded machine.
+	waitServing(t, serving)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -118,15 +165,14 @@ func TestServer_ServeReturnsErrServerClosed(t *testing.T) {
 }
 
 func TestServer_RepeatServeReturnsErrServerClosed(t *testing.T) {
-	hs := howhttptest.NewUnstartedServer(noopHandler)
-	t.Cleanup(func() { _ = hs.Close() })
+	hs, serving := newServingSignalServer(t)
 
 	first := make(chan error, 1)
 	go func() { first <- hs.Serve() }()
 
-	// Give Serve a moment to enter the loop so the test exercises the
+	// Wait for Serve to enter the accept loop so the test exercises the
 	// post-startOnce path, not the pre-Serve fast path.
-	time.Sleep(50 * time.Millisecond)
+	waitServing(t, serving)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -158,8 +204,7 @@ func TestServer_RepeatServeReturnsErrServerClosed(t *testing.T) {
 }
 
 func TestServer_ConcurrentServeBothReturn(t *testing.T) {
-	hs := howhttptest.NewUnstartedServer(noopHandler)
-	t.Cleanup(func() { _ = hs.Close() })
+	hs, serving := newServingSignalServer(t)
 
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
@@ -171,7 +216,11 @@ func TestServer_ConcurrentServeBothReturn(t *testing.T) {
 		}(i)
 	}
 
-	time.Sleep(50 * time.Millisecond)
+	// Wait until one of the Serve calls has started the accept loop. From
+	// then on, both calls are past the pre-Serve shortcut: the other one
+	// either already waits for the result or, when it gets there, finds
+	// the server started.
+	waitServing(t, serving)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

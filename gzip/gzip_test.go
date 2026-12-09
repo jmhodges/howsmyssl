@@ -41,8 +41,10 @@ func TestGzipped(t *testing.T) {
 func TestNoGzip(t *testing.T) {
 	body := "This is the body"
 
+	gotAccept := make(chan []string, 1)
 	h := GZIPHandler(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
+			gotAccept <- r.Header.Values("Accept-Encoding")
 			w.Header().Set("Content-Type", "text/plain")
 			_, err := w.Write([]byte(body))
 			if err != nil {
@@ -52,13 +54,27 @@ func TestNoGzip(t *testing.T) {
 	s := httptest.NewServer(h)
 	defer s.Close()
 
+	// http.DefaultClient's transport adds "Accept-Encoding: gzip" to a
+	// request that has none, and then quietly unzips the response and drops
+	// its Content-Encoding header. Turn that off, so the request really
+	// carries no Accept-Encoding and the checks below see the bytes the
+	// server sent.
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+
 	req, err := http.NewRequest("GET", s.URL, nil)
 	if err != nil {
 		panic(err)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		panic(err)
+	}
+	if ae := <-gotAccept; len(ae) != 0 {
+		t.Fatalf("the request reached the server with Accept-Encoding %q, want none", ae)
+	}
+	if res.Uncompressed {
+		t.Errorf("the client unzipped the response itself, so the checks below can't see what the server sent")
 	}
 	assertStatus(http.StatusOK, res.StatusCode, t)
 	assertHeader("Content-Encoding", "", res, t)
