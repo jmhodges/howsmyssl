@@ -720,7 +720,20 @@ func apiFieldServer(t *testing.T) *howhttptest.Server {
 	ama.Store(am)
 	oa := newOriginAllower(ama, "testhostname", nullLogClient{}, new(expvar.Map).Init(), newTestLogger(t))
 	tm := tlsMux("", "www.howsmyssl.com", "www.howsmyssl.com", makeStaticHandler(stats), handleWeb, oa, newTestLogger(t), newTestLogger(t))
-	srv := howhttptest.NewServer(tm)
+	// The request log line is written to t after the handler is done, and a
+	// HEAD answer over HTTP/2 ends its stream before then. So the client can
+	// have its whole answer, and the test can end, while that line is still
+	// to come, and t.Log after a test ends is a data race. Waiting here for
+	// every handler to return, after the server is closed, keeps each log
+	// line inside the test.
+	var handlers sync.WaitGroup
+	srv := howhttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		tm.ServeHTTP(w, r)
+	}))
+	// Cleanups run last added first: close the server, then wait.
+	t.Cleanup(handlers.Wait)
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -1093,6 +1106,83 @@ func TestAPIFieldHeadersOnAFailedAnswer(t *testing.T) {
 			}
 			if got := w.Body.String(); got != "500 Internal Server Error" {
 				t.Errorf("body: want %q, got %q", "500 Internal Server Error", got)
+			}
+		})
+	}
+}
+
+// Over HTTP/1.1, each header goes out as one line, and none twice. Go's
+// client folds two identical lines, such as two "Content-Length: 1224", into
+// one value, so the tests above can't see them. Some proxies refuse such an
+// answer. This reads a few answers as the bytes the server sent.
+func TestAPIFieldHeadersOnTheWire(t *testing.T) {
+	srv := apiFieldServer(t)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %s", err)
+	}
+	long := strings.Repeat("cb", 5000)
+	answers := []struct {
+		name   string
+		method string
+		path   string
+		origin string
+		status string
+	}{
+		{name: "page", method: "GET", path: "/", status: "200 OK"},
+		{name: "page head", method: "HEAD", path: "/", status: "200 OK"},
+		{name: "json", method: "GET", path: "/a/check", status: "200 OK"},
+		{name: "long jsonp", method: "GET", path: "/a/check?callback=" + long, status: "200 OK"},
+		{name: "blocked json", method: "GET", path: "/a/check", origin: "https://blocked.example", status: "400 Bad Request"},
+	}
+	for _, a := range answers {
+		t.Run(a.name, func(t *testing.T) {
+			conf := srv.ClientTLS1274Config()
+			conf.NextProtos = []string{"http/1.1"}
+			c, err := tls.Dial("tcp", u.Host, conf)
+			if err != nil {
+				t.Fatalf("Dial: %s", err)
+			}
+			defer c.Close()
+			if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatalf("SetDeadline: %s", err)
+			}
+			req := a.method + " " + a.path + " HTTP/1.1\r\nHost: " + u.Host + "\r\n"
+			if a.origin != "" {
+				req += "Origin: " + a.origin + "\r\n"
+			}
+			if _, err := io.WriteString(c, req+"\r\n"); err != nil {
+				t.Fatalf("writing the request: %s", err)
+			}
+			// The server closes the connection after its answer.
+			b, err := io.ReadAll(c)
+			if err != nil {
+				t.Fatalf("reading the answer: %s", err)
+			}
+			head, _, ok := strings.Cut(string(b), "\r\n\r\n")
+			if !ok {
+				t.Fatalf("no end of the headers in %q", b)
+			}
+			lines := strings.Split(head, "\r\n")
+			if want := "HTTP/1.1 " + a.status; lines[0] != want {
+				t.Errorf("status line: want %q, got %q", want, lines[0])
+			}
+			seen := make(map[string]int)
+			for _, l := range lines[1:] {
+				name, _, ok := strings.Cut(l, ":")
+				if !ok {
+					t.Errorf("header line with no colon: %q", l)
+					continue
+				}
+				seen[http.CanonicalHeaderKey(name)]++
+			}
+			for name, n := range seen {
+				if n != 1 {
+					t.Errorf("%s: want one line, got %d", name, n)
+				}
+			}
+			if seen["Content-Length"] != 1 {
+				t.Errorf("Content-Length: want one line, got %d", seen["Content-Length"])
 			}
 		})
 	}
