@@ -3,12 +3,9 @@ package main
 import (
 	"bytes"
 	"crypto/x509"
-	"encoding/pem"
 	"expvar"
 	"io"
-	"log"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -842,31 +839,6 @@ func TestRatingCutovers(t *testing.T) {
 			})
 		}
 	})
-}
-
-var serverConf *tls.Config
-var rootCA *x509.Certificate
-var rootCAZtls *zx509.Certificate
-
-func init() {
-	serverConf = makeTLSConfig("./config/development_cert.pem", "./config/development_key.pem")
-	certBytes, err := os.ReadFile("./config/development_ca_cert.pem")
-	if err != nil {
-		log.Fatal(err)
-	}
-	cblock, _ := pem.Decode(certBytes)
-
-	certs, err := x509.ParseCertificates(cblock.Bytes)
-	if err != nil {
-		log.Fatalf("x509.ParseCertificates: %s", err)
-	}
-	rootCA = certs[0]
-
-	zcerts, err := zx509.ParseCertificates(cblock.Bytes)
-	if err != nil {
-		log.Fatalf("zx509.ParseCertificates: %s", err)
-	}
-	rootCAZtls = zcerts[0]
 }
 
 // tlsTestHandshakeTimeout bounds the dial plus TLS handshake in connect and
