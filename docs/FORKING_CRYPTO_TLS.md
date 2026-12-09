@@ -237,13 +237,20 @@ SignatureAlgorithms []SignatureScheme
 * Stash the incoming ClientHello on the conn as soon as it's read:
   `c.clientHello = clientHello`.
 * Disable session resumption for TLS ≤ 1.0 so the full-handshake cipher-selection
-  path (and thus BEAST detectability) always runs:
+  path (and thus BEAST detectability) always runs. `checkForResumption` has
+  already copied the old session into the conn by then, so undo every field it
+  set (check upstream's `checkForResumption` for new ones on each port):
 
   ```go
   // Disallow resumption when client is at TLS 1.0 or below so that
   // we can be sure the checks for HasBeastVulnSuites is set correctly.
   if c.vers <= VersionTLS10 {
       hs.sessionState = nil
+      c.didResume = false
+      c.peerCertificates, c.verifiedChains = nil, nil
+      c.ocspResponse, c.scts = nil, nil
+      c.extMasterSecret = false
+      c.curveID = 0
   }
   ```
 

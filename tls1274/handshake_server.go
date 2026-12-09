@@ -85,6 +85,14 @@ func (hs *serverHandshakeState) handshake() error {
 	// correctly. A latency and CPU hit, but tolerable for accuracy.
 	if c.vers <= VersionTLS10 {
 		hs.sessionState = nil
+		// checkForResumption has already marked the connection resumed
+		// and copied the session's fields into it. Undo that, so that a
+		// full TLS 1.0 handshake isn't reported as resumed.
+		c.didResume = false
+		c.peerCertificates, c.verifiedChains = nil, nil
+		c.ocspResponse, c.scts = nil, nil
+		c.extMasterSecret = false
+		c.curveID = 0
 	}
 	if hs.sessionState != nil {
 		// The client has included a session ticket and so we do an abbreviated handshake.
