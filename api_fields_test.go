@@ -5,18 +5,22 @@ import (
 	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
+	"expvar"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	howhttptest "github.com/jmhodges/howsmyssl/howhttp/httptest"
 	tls "github.com/jmhodges/howsmyssl/tls1274"
 	ztls "github.com/zmap/zcrypto/tls"
 )
@@ -578,6 +582,23 @@ func TestAPIFieldNamesFollowRegistry(t *testing.T) {
 		0xCC15: "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256_OLD",
 		0xFF85: "TLS_GOST2012256-GOST89-GOST89",
 	}
+	// The TLS 1.2 hash and signature pairs that the signature registry
+	// reserves "for backward compatibility" without naming them. A table may
+	// name one only with exactly this name, made from the TLS HashAlgorithm
+	// and TLS SignatureAlgorithm registries' names for its two bytes. Any
+	// other name, or a name for any other reserved value, is an error.
+	tls12SignaturePairs := map[uint16]string{
+		0x0101: "rsa_pkcs1_md5",
+		0x0102: "dsa_md5",
+		0x0103: "ecdsa_md5",
+		0x0202: "dsa_sha1",
+		0x0301: "rsa_pkcs1_sha224",
+		0x0302: "dsa_sha224",
+		0x0303: "ecdsa_sha224",
+		0x0402: "dsa_sha256",
+		0x0502: "dsa_sha384",
+		0x0602: "dsa_sha512",
+	}
 	tables := []struct {
 		name         string
 		table        map[uint16]string
@@ -585,10 +606,11 @@ func TestAPIFieldNamesFollowRegistry(t *testing.T) {
 		parse        func(string) (lo, hi uint16, ok bool)
 		greaseFormat string
 		unregistered map[uint16]string
+		reserved     map[uint16]string
 	}{
-		{"allCipherSuites", allCipherSuites, "tls-parameters-4.csv", apiFieldHex, "TLS_GREASE_IS_THE_WORD_%02X", unregisteredSuites},
-		{"allNamedGroups", allNamedGroups, "tls-parameters-8.csv", apiFieldDecimal, "GREASE_%02X", nil},
-		{"allSignatureSchemes", allSignatureSchemes, "tls-signaturescheme.csv", apiFieldHex, "GREASE_%02X", nil},
+		{"allCipherSuites", allCipherSuites, "tls-parameters-4.csv", apiFieldHex, "TLS_GREASE_IS_THE_WORD_%02X", unregisteredSuites, nil},
+		{"allNamedGroups", allNamedGroups, "tls-parameters-8.csv", apiFieldDecimal, "GREASE_%02X", nil, nil},
+		{"allSignatureSchemes", allSignatureSchemes, "tls-signaturescheme.csv", apiFieldHex, "GREASE_%02X", nil, tls12SignaturePairs},
 	}
 	for _, tb := range tables {
 		t.Run(tb.name, func(t *testing.T) {
@@ -616,9 +638,13 @@ func TestAPIFieldNamesFollowRegistry(t *testing.T) {
 					}
 					continue
 				}
-				// The registry keeps the values below 0x0700 for TLS
-				// 1.2's hash and signature pairs, and names only some.
-				if tb.name == "allSignatureSchemes" && v < 0x0700 && apiFieldUnnamed(unnamed, v) == "Reserved for backward compatibility" {
+				if want, ok := tb.reserved[v]; ok {
+					if got != want {
+						t.Errorf("%#04x: a TLS 1.2 hash and signature pair, want %q, got %q", v, want, got)
+					}
+					if desc := apiFieldUnnamed(unnamed, v); desc != "Reserved for backward compatibility" {
+						t.Errorf("%#04x: %s names it %q, and the registry now has %q there", v, tb.name, got, desc)
+					}
 					continue
 				}
 				t.Errorf("%#04x: %s names it %q, and the registry names nothing there", v, tb.name, got)
@@ -657,16 +683,86 @@ func TestAPIFieldBlockedSiteAnswer(t *testing.T) {
 	if len(got) != 2 {
 		t.Errorf("want only error and tls_version, got %q", got)
 	}
+	// And the whole answer, byte for byte, so that the sentence between "Err
+	// 0" and the link is pinned too.
+	const want = `{"error": "See tls_version for the sign up link", "tls_version": "Err 0 The website calling howsmyssl.com's API has been making many calls and does not have a subscription. See https://subscriptions.howsmyssl.com/signup for how to get one."}`
+	if string(disallowedOriginBody) != want {
+		t.Errorf("blocked site's answer, diff (-want +got):\n%s", cmp.Diff(want, string(disallowedOriginBody)))
+	}
 }
 
-// Any site may call the API from a browser.
-func TestAPIFieldCORSHeader(t *testing.T) {
-	h := make(http.Header)
-	defaultResponseHeaders(h, httptest.NewRequest("GET", "/a/check", nil), "application/json")
-	if got := h.Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Errorf("Access-Control-Allow-Origin: want *, got %q", got)
+// Every answer the page and the API give carries the CORS header that lets
+// any site call them from a browser, its own content type, and a
+// Content-Length that is the body's length: the page, the API's JSON and
+// JSONP, and both of a blocked site's answers. Each goes through the real
+// server, over HTTP/1.1 and HTTP/2.
+func TestAPIFieldHeadersOnEveryAnswer(t *testing.T) {
+	index = loadIndex()
+	stats := newStatusStats(new(expvar.Map).Init())
+	am := &allowMaps{
+		AllowTheseDomains: make(map[string]bool),
+		AllowSubdomainsOn: make(map[string]bool),
+		BlockedDomains:    map[string]bool{"blocked.example": true},
 	}
-	if got := h.Get("Content-Type"); got != "application/json" {
-		t.Errorf("Content-Type: want application/json, got %q", got)
+	ama := &atomic.Pointer[allowMaps]{}
+	ama.Store(am)
+	oa := newOriginAllower(ama, "testhostname", nullLogClient{}, new(expvar.Map).Init(), newTestLogger(t))
+	tm := tlsMux("", "www.howsmyssl.com", "www.howsmyssl.com", makeStaticHandler(stats), handleWeb, oa, newTestLogger(t), newTestLogger(t))
+	srv := howhttptest.NewServer(tm)
+	t.Cleanup(srv.Close)
+
+	answers := []struct {
+		name        string
+		path        string
+		origin      string
+		status      int
+		contentType string
+	}{
+		{"page", "/", "", http.StatusOK, "text/html;charset=utf-8"},
+		{"json", "/a/check", "", http.StatusOK, "application/json"},
+		{"jsonp", "/a/check?callback=cb", "", http.StatusOK, "application/javascript"},
+		{"blocked json", "/a/check", "https://blocked.example", http.StatusBadRequest, "application/json"},
+		{"blocked jsonp", "/a/check?callback=cb", "https://blocked.example", http.StatusOK, "application/javascript"},
+	}
+	for _, proto := range []string{"http/1.1", "h2"} {
+		tlsConf := srv.ClientTLSConfig()
+		tlsConf.NextProtos = []string{proto}
+		// No gzip, so that Content-Length is the handler's own.
+		c := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConf, ForceAttemptHTTP2: proto == "h2", DisableCompression: true}}
+		for _, a := range answers {
+			t.Run(proto+"/"+a.name, func(t *testing.T) {
+				r, err := http.NewRequestWithContext(t.Context(), "GET", srv.URL+a.path, nil)
+				if err != nil {
+					t.Fatalf("NewRequest: %s", err)
+				}
+				if a.origin != "" {
+					r.Header.Set("Origin", a.origin)
+				}
+				resp, err := c.Do(r)
+				if err != nil {
+					t.Fatalf("Do: %s", err)
+				}
+				defer resp.Body.Close()
+				b, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("ReadAll: %s", err)
+				}
+				if resp.StatusCode != a.status {
+					t.Errorf("status: want %d, got %d", a.status, resp.StatusCode)
+				}
+				if got := resp.Header.Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "*" {
+					t.Errorf("Access-Control-Allow-Origin: want [*], got %q", got)
+				}
+				if got := resp.Header.Get("Content-Type"); got != a.contentType {
+					t.Errorf("Content-Type: want %q, got %q", a.contentType, got)
+				}
+				if want := strconv.Itoa(len(b)); resp.Header.Get("Content-Length") != want {
+					t.Errorf("Content-Length: want %s, the body's length, got %q", want, resp.Header.Get("Content-Length"))
+				}
+				if len(b) == 0 {
+					t.Errorf("empty body")
+				}
+			})
+		}
 	}
 }
