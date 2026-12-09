@@ -26,6 +26,20 @@ func (sc *countingSessionCache) Get(key string) (*stdtls.ClientSessionState, boo
 	return s, ok
 }
 
+// countingZSessionCache is countingSessionCache for zcrypto's client.
+type countingZSessionCache struct {
+	ztls.ClientSessionCache
+	hits atomic.Int64
+}
+
+func (sc *countingZSessionCache) Get(key string) (*ztls.ClientSessionState, bool) {
+	s, ok := sc.ClientSessionCache.Get(key)
+	if ok && s != nil {
+		sc.hits.Add(1)
+	}
+	return s, ok
+}
+
 // serverHandshakeWith runs one handshake of the fork's server, under the
 // production TLS config, against the given client and returns what each side
 // saw. The client keeps reading until the server closes, so that it takes in
@@ -129,7 +143,7 @@ func TestTLS10FullHandshakeIsNotReportedResumed(t *testing.T) {
 // server that wrongly thinks it resumed reports no TLSUnique at all.
 func TestTLS10FullHandshakeWithoutEMSKeepsTLSUnique(t *testing.T) {
 	conf := makeTLSConfig("config/development_cert.pem", "config/development_key.pem")
-	cache := ztls.NewLRUClientSessionCache(4)
+	cache := &countingZSessionCache{ClientSessionCache: ztls.NewLRUClientSessionCache(4)}
 	dial := func(c net.Conn) (any, io.Reader, error) {
 		cl := ztls.Client(c, &ztls.Config{
 			InsecureSkipVerify: true,
@@ -142,8 +156,15 @@ func TestTLS10FullHandshakeWithoutEMSKeepsTLSUnique(t *testing.T) {
 		return cl.ConnectionState(), cl, err
 	}
 	for i := range 2 {
+		before := cache.hits.Load()
 		ss, a := serverHandshakeWith(t, conf, dial)
 		cs := a.(ztls.ConnectionState)
+		// Without a session from the first connection to offer, the second
+		// one is a full handshake whatever the server does with tickets, and
+		// "not resumed" below proves nothing.
+		if i == 1 && cache.hits.Load() == before {
+			t.Fatalf("connection 2: the client had no session from connection 1 to offer")
+		}
 		if ss.DidResume || cs.DidResume {
 			t.Errorf("connection %d: resumed at TLS 1.0 (server %t, client %t)", i+1, ss.DidResume, cs.DidResume)
 		}
