@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/csv"
@@ -9,20 +12,27 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	howhttptest "github.com/jmhodges/howsmyssl/howhttp/httptest"
 	tls "github.com/jmhodges/howsmyssl/tls1274"
 	ztls "github.com/zmap/zcrypto/tls"
+	zx509 "github.com/zmap/zcrypto/x509"
+	"golang.org/x/net/http2"
 )
 
 // These tests pin the fields of the API's answer and of the page, other than
@@ -691,16 +701,18 @@ func TestAPIFieldBlockedSiteAnswer(t *testing.T) {
 	}
 }
 
-// Every answer the page and the API give carries the CORS header that lets
-// any site call them from a browser, its own content type, and a
-// Content-Length that is the body's length: the page, the API's JSON and
-// JSONP, and both of a blocked site's answers. Each goes through the real
-// server, over HTTP/1.1 and HTTP/2.
-func TestAPIFieldHeadersOnEveryAnswer(t *testing.T) {
+// apiFieldHSTS is the Strict-Transport-Security value every answer carries,
+// written out so that a change to hstsHeaderValue shows.
+const apiFieldHSTS = "max-age=631138519; includeSubdomains; preload"
+
+// apiFieldServer runs the real server, with the page, the API, an allowed
+// site and a blocked one.
+func apiFieldServer(t *testing.T) *howhttptest.Server {
+	t.Helper()
 	index = loadIndex()
 	stats := newStatusStats(new(expvar.Map).Init())
 	am := &allowMaps{
-		AllowTheseDomains: make(map[string]bool),
+		AllowTheseDomains: map[string]bool{"allowed.example": true},
 		AllowSubdomainsOn: make(map[string]bool),
 		BlockedDomains:    map[string]bool{"blocked.example": true},
 	}
@@ -710,59 +722,378 @@ func TestAPIFieldHeadersOnEveryAnswer(t *testing.T) {
 	tm := tlsMux("", "www.howsmyssl.com", "www.howsmyssl.com", makeStaticHandler(stats), handleWeb, oa, newTestLogger(t), newTestLogger(t))
 	srv := howhttptest.NewServer(tm)
 	t.Cleanup(srv.Close)
+	return srv
+}
+
+// apiFieldConn is a client's connection that tells when it has ended, by
+// either side closing it.
+type apiFieldConn struct {
+	net.Conn
+	once  sync.Once
+	ended chan struct{}
+}
+
+func newAPIFieldConn(c net.Conn) *apiFieldConn {
+	return &apiFieldConn{Conn: c, ended: make(chan struct{})}
+}
+
+func (c *apiFieldConn) end() { c.once.Do(func() { close(c.ended) }) }
+
+func (c *apiFieldConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil {
+		c.end()
+	}
+	return n, err
+}
+
+func (c *apiFieldConn) Close() error {
+	c.end()
+	return c.Conn.Close()
+}
+
+// waitForEnd fails t unless the connection ends soon after its answer. The
+// server sends "Connection: close" on every answer, so that no client keeps
+// the large connection it holds open: over HTTP/1.1 the client closes it,
+// and over HTTP/2 the server sends GOAWAY and closes it. Without that, both
+// sides would keep it open for minutes. Once one connection has outlived
+// the wait, stuck is set and later ones are only checked, not waited on, so
+// that a test with many answers fails in seconds.
+func (c *apiFieldConn) waitForEnd(t *testing.T, stuck *bool) {
+	t.Helper()
+	wait := 5 * time.Second
+	if *stuck {
+		wait = 0
+	}
+	select {
+	case <-c.ended:
+	case <-time.After(wait):
+		*stuck = true
+		t.Errorf("the connection was still open %s after its answer", wait)
+	}
+}
+
+// apiFieldWantHeaders checks the whole set of headers an answer from the
+// page or the API carries, and nothing more: the CORS header with "*", for
+// every site, its content type, HSTS, Vary for gzip, "Connection: close"
+// over HTTP/1.1 (HTTP/2 has no such header, and waitForEnd checks the GOAWAY
+// the server sends in its place), and a Content-Length that
+// is the body's length. contentLength is -1 for a gzipped answer, which
+// carries Content-Encoding instead and leaves Content-Length to net/http.
+func apiFieldWantHeaders(t *testing.T, resp *http.Response, contentType string, contentLength int, rawBody []byte) {
+	t.Helper()
+	want := http.Header{
+		"Access-Control-Allow-Origin": {"*"},
+		"Content-Type":                {contentType},
+		"Strict-Transport-Security":   {apiFieldHSTS},
+		"Vary":                        {"Accept-Encoding"},
+	}
+	// net/http's client takes "Connection: close" out of the headers and
+	// sets Close.
+	if resp.ProtoMajor == 1 && !resp.Close {
+		t.Errorf(`want "Connection: close" over HTTP/1.1, got none`)
+	}
+	got := resp.Header.Clone()
+	delete(got, "Date")
+	if contentLength >= 0 {
+		want["Content-Length"] = []string{strconv.Itoa(contentLength)}
+	} else {
+		want["Content-Encoding"] = []string{"gzip"}
+		// net/http adds Content-Length to a short answer by itself. If it is
+		// there, it must count the gzipped bytes.
+		if cl, ok := got["Content-Length"]; ok {
+			if len(cl) != 1 || cl[0] != strconv.Itoa(len(rawBody)) {
+				t.Errorf("gzipped answer's Content-Length: want [%d], the gzipped body's length, got %q", len(rawBody), cl)
+			}
+			delete(got, "Content-Length")
+		}
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("headers (-want +got):\n%s", diff)
+	}
+	if contentLength >= 0 && resp.ContentLength != int64(contentLength) {
+		t.Errorf("ContentLength: want %d, got %d", contentLength, resp.ContentLength)
+	}
+}
+
+// Every answer the page and the API give carries exactly the headers
+// apiFieldWantHeaders lists: the page, the API's JSON and JSONP, both of a
+// blocked site's answers, the answers an allowed site and a site on neither
+// list get when they send their Origin, gzipped answers and HEAD requests.
+// Each goes through the real server, over HTTP/1.1 and HTTP/2, on a
+// connection of its own. The long callbacks make answers far over the 2 KB
+// and 4 KB that net/http buffers, below which it adds Content-Length by
+// itself, so that the handler's own Content-Length is what is checked there.
+func TestAPIFieldHeadersOnEveryAnswer(t *testing.T) {
+	srv := apiFieldServer(t)
+	long := strings.Repeat("cb", 5000)
 
 	answers := []struct {
-		name        string
-		path        string
-		origin      string
-		status      int
-		contentType string
+		name           string
+		method         string
+		path           string
+		origin         string
+		acceptEncoding string
+		status         int
+		contentType    string
+		// identity names the plain GET answer earlier in this list whose
+		// body this one has, gzipped or as the length a HEAD request gets.
+		identity string
+		// large is set for answers that must be over net/http's buffers.
+		large bool
 	}{
-		{"page", "/", "", http.StatusOK, "text/html;charset=utf-8"},
-		{"json", "/a/check", "", http.StatusOK, "application/json"},
-		{"jsonp", "/a/check?callback=cb", "", http.StatusOK, "application/javascript"},
-		{"blocked json", "/a/check", "https://blocked.example", http.StatusBadRequest, "application/json"},
-		{"blocked jsonp", "/a/check?callback=cb", "https://blocked.example", http.StatusOK, "application/javascript"},
+		{name: "page", path: "/", status: http.StatusOK, contentType: "text/html;charset=utf-8", large: true},
+		{name: "json", path: "/a/check", status: http.StatusOK, contentType: "application/json"},
+		{name: "jsonp", path: "/a/check?callback=cb", status: http.StatusOK, contentType: "application/javascript"},
+		{name: "long jsonp", path: "/a/check?callback=" + long, status: http.StatusOK, contentType: "application/javascript", large: true},
+		{name: "allowed site json", path: "/a/check", origin: "https://allowed.example", status: http.StatusOK, contentType: "application/json"},
+		{name: "allowed site jsonp", path: "/a/check?callback=cb", origin: "https://allowed.example", status: http.StatusOK, contentType: "application/javascript"},
+		{name: "allowed site long jsonp", path: "/a/check?callback=" + long, origin: "https://allowed.example", status: http.StatusOK, contentType: "application/javascript", large: true},
+		{name: "unlisted site json", path: "/a/check", origin: "https://unlisted.example", status: http.StatusOK, contentType: "application/json"},
+		{name: "blocked json", path: "/a/check", origin: "https://blocked.example", status: http.StatusBadRequest, contentType: "application/json"},
+		{name: "blocked jsonp", path: "/a/check?callback=cb", origin: "https://blocked.example", status: http.StatusOK, contentType: "application/javascript"},
+		{name: "blocked long jsonp", path: "/a/check?callback=" + long, origin: "https://blocked.example", status: http.StatusOK, contentType: "application/javascript", large: true},
+		{name: "gzipped page", path: "/", acceptEncoding: "gzip", status: http.StatusOK, contentType: "text/html;charset=utf-8", identity: "page"},
+		{name: "gzipped json", path: "/a/check", acceptEncoding: "gzip", status: http.StatusOK, contentType: "application/json", identity: "json"},
+		{name: "gzipped long jsonp", path: "/a/check?callback=" + long, acceptEncoding: "gzip", status: http.StatusOK, contentType: "application/javascript", identity: "long jsonp"},
+		{name: "gzipped blocked json", path: "/a/check", origin: "https://blocked.example", acceptEncoding: "gzip", status: http.StatusBadRequest, contentType: "application/json", identity: "blocked json"},
+		// gzip leaves HEAD requests alone, so these carry the plain GET's
+		// Content-Length and no Content-Encoding.
+		{name: "page head", method: "HEAD", path: "/", acceptEncoding: "gzip", status: http.StatusOK, contentType: "text/html;charset=utf-8", identity: "page"},
+		{name: "json head", method: "HEAD", path: "/a/check", acceptEncoding: "gzip", status: http.StatusOK, contentType: "application/json", identity: "json"},
 	}
+	stuck := false
 	for _, proto := range []string{"http/1.1", "h2"} {
-		tlsConf := srv.ClientTLSConfig()
-		tlsConf.NextProtos = []string{proto}
-		// No gzip, so that Content-Length is the handler's own.
-		c := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConf, ForceAttemptHTTP2: proto == "h2", DisableCompression: true}}
+		plain := make(map[string][]byte)
 		for _, a := range answers {
 			t.Run(proto+"/"+a.name, func(t *testing.T) {
-				r, err := http.NewRequestWithContext(t.Context(), "GET", srv.URL+a.path, nil)
+				var conn *apiFieldConn
+				tlsConf := srv.ClientTLSConfig()
+				tlsConf.NextProtos = []string{proto}
+				c := &http.Client{Transport: &http.Transport{
+					TLSClientConfig:   tlsConf,
+					ForceAttemptHTTP2: proto == "h2",
+					// The Accept-Encoding below is sent as written, and the
+					// body comes back as the server sent it.
+					DisableCompression: true,
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						nc, err := new(net.Dialer).DialContext(ctx, network, addr)
+						if err != nil {
+							return nil, err
+						}
+						conn = newAPIFieldConn(nc)
+						return conn, nil
+					},
+				}}
+				method := a.method
+				if method == "" {
+					method = "GET"
+				}
+				r, err := http.NewRequestWithContext(t.Context(), method, srv.URL+a.path, nil)
 				if err != nil {
 					t.Fatalf("NewRequest: %s", err)
 				}
 				if a.origin != "" {
 					r.Header.Set("Origin", a.origin)
 				}
+				if a.acceptEncoding != "" {
+					r.Header.Set("Accept-Encoding", a.acceptEncoding)
+				}
 				resp, err := c.Do(r)
 				if err != nil {
 					t.Fatalf("Do: %s", err)
 				}
-				defer resp.Body.Close()
 				b, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
 				if err != nil {
 					t.Fatalf("ReadAll: %s", err)
 				}
 				if resp.StatusCode != a.status {
 					t.Errorf("status: want %d, got %d", a.status, resp.StatusCode)
 				}
-				if got := resp.Header.Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "*" {
-					t.Errorf("Access-Control-Allow-Origin: want [*], got %q", got)
+				if want := map[string]int{"http/1.1": 1, "h2": 2}[proto]; resp.ProtoMajor != want {
+					t.Errorf("ProtoMajor: want %d, got %d", want, resp.ProtoMajor)
 				}
-				if got := resp.Header.Get("Content-Type"); got != a.contentType {
-					t.Errorf("Content-Type: want %q, got %q", a.contentType, got)
+
+				switch {
+				case a.method == "HEAD":
+					if len(b) != 0 {
+						t.Errorf("HEAD answer has a body of %d bytes", len(b))
+					}
+					apiFieldWantHeaders(t, resp, a.contentType, len(plain[a.identity]), b)
+				case a.acceptEncoding == "gzip":
+					apiFieldWantHeaders(t, resp, a.contentType, -1, b)
+					zr, err := gzip.NewReader(bytes.NewReader(b))
+					if err != nil {
+						t.Fatalf("gzip.NewReader: %s", err)
+					}
+					ub, err := io.ReadAll(zr)
+					if err != nil {
+						t.Fatalf("reading the gzipped body: %s", err)
+					}
+					if !bytes.Equal(ub, plain[a.identity]) {
+						t.Errorf("gzipped body: want the %s answer's %d bytes, got %d bytes that differ", a.identity, len(plain[a.identity]), len(ub))
+					}
+				default:
+					apiFieldWantHeaders(t, resp, a.contentType, len(b), b)
+					if len(b) == 0 {
+						t.Errorf("empty body")
+					}
+					plain[a.name] = b
 				}
-				if want := strconv.Itoa(len(b)); resp.Header.Get("Content-Length") != want {
-					t.Errorf("Content-Length: want %s, the body's length, got %q", want, resp.Header.Get("Content-Length"))
+				if a.large && len(b) <= 8<<10 {
+					t.Errorf("body: want more than %d bytes, got %d", 8<<10, len(b))
 				}
-				if len(b) == 0 {
-					t.Errorf("empty body")
+				if conn == nil {
+					t.Fatalf("no connection was dialed")
 				}
+				// Before closing idle connections ourselves, which would
+				// end it too.
+				conn.waitForEnd(t, &stuck)
+				c.CloseIdleConnections()
 			})
 		}
+	}
+}
+
+// A client that offers every cipher suite the API names gets a JSON answer
+// far over net/http's buffers, as real clients that offer many suites do,
+// and it carries the same headers as every other answer.
+func TestAPIFieldHeadersOnALargeJSONAnswer(t *testing.T) {
+	srv := apiFieldServer(t)
+	roots := zx509.NewCertPool()
+	leaf, err := zx509.ParseCertificate(srv.Certificate().Raw)
+	if err != nil {
+		t.Fatalf("zx509.ParseCertificate: %s", err)
+	}
+	roots.AddCert(leaf)
+	var suites []uint16
+	for v := range allCipherSuites {
+		suites = append(suites, v)
+	}
+	slices.Sort(suites)
+
+	// dial returns the TLS connection, and the TCP connection under it,
+	// which tells when it has ended.
+	dial := func(t *testing.T, proto string) (*ztls.Conn, *apiFieldConn) {
+		t.Helper()
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse: %s", err)
+		}
+		nc, err := new(net.Dialer).DialContext(t.Context(), "tcp", u.Host)
+		if err != nil {
+			t.Fatalf("Dial: %s", err)
+		}
+		conn := newAPIFieldConn(nc)
+		zc := ztls.Client(conn, &ztls.Config{
+			ServerName:   "127.0.0.1",
+			RootCAs:      roots,
+			CipherSuites: suites,
+			ForceSuites:  true,
+			NextProtos:   []string{proto},
+		})
+		if err := zc.Handshake(); err != nil {
+			t.Fatalf("Handshake: %s", err)
+		}
+		if got := zc.ConnectionState().NegotiatedProtocol; got != proto {
+			t.Fatalf("ALPN: want %q, got %q", proto, got)
+		}
+		return zc, conn
+	}
+
+	stuck := false
+	for _, proto := range []string{"http/1.1", "h2"} {
+		t.Run(proto, func(t *testing.T) {
+			zc, conn := dial(t, proto)
+			var rt http.RoundTripper
+			if proto == "h2" {
+				cc, err := (&http2.Transport{DisableCompression: true}).NewClientConn(zc)
+				if err != nil {
+					t.Fatalf("NewClientConn: %s", err)
+				}
+				rt = cc
+			} else {
+				rt = &http.Transport{
+					DisableCompression: true,
+					DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return zc, nil
+					},
+				}
+			}
+			r, err := http.NewRequestWithContext(t.Context(), "GET", srv.URL+"/a/check", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %s", err)
+			}
+			resp, err := rt.RoundTrip(r)
+			if err != nil {
+				t.Fatalf("RoundTrip: %s", err)
+			}
+			b, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("ReadAll: %s", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status: want %d, got %d", http.StatusOK, resp.StatusCode)
+			}
+			apiFieldWantHeaders(t, resp, "application/json", len(b), b)
+			if len(b) <= 8<<10 {
+				t.Errorf("body: want more than %d bytes, got %d", 8<<10, len(b))
+			}
+			var ci struct {
+				Suites []string `json:"given_cipher_suites"`
+			}
+			if err := json.Unmarshal(b, &ci); err != nil {
+				t.Fatalf("json.Unmarshal: %s", err)
+			}
+			if len(ci.Suites) < len(suites) {
+				t.Errorf("given_cipher_suites: want at least the %d offered, got %d", len(suites), len(ci.Suites))
+			}
+			conn.waitForEnd(t, &stuck)
+			if tr, ok := rt.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		})
+	}
+}
+
+// When the server can't build a report, the page and the API answer 500
+// with the same CORS, HSTS, Vary and Connection headers and a plain text
+// type. A request with no TLS connection behind it, as here, is such a
+// case.
+func TestAPIFieldHeadersOnAFailedAnswer(t *testing.T) {
+	index = loadIndex()
+	stats := newStatusStats(new(expvar.Map).Init())
+	am := &allowMaps{
+		AllowTheseDomains: make(map[string]bool),
+		AllowSubdomainsOn: make(map[string]bool),
+		BlockedDomains:    make(map[string]bool),
+	}
+	ama := &atomic.Pointer[allowMaps]{}
+	ama.Store(am)
+	oa := newOriginAllower(ama, "testhostname", nullLogClient{}, new(expvar.Map).Init(), newTestLogger(t))
+	tm := tlsMux("", "www.howsmyssl.com", "www.howsmyssl.com", makeStaticHandler(stats), handleWeb, oa, newTestLogger(t), newTestLogger(t))
+	for _, path := range []string{"/", "/a/check", "/a/check?callback=cb"} {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tm.ServeHTTP(w, httptest.NewRequest("GET", "https://www.howsmyssl.com"+path, nil))
+			if w.Code != http.StatusInternalServerError {
+				t.Errorf("status: want %d, got %d", http.StatusInternalServerError, w.Code)
+			}
+			want := http.Header{
+				"Access-Control-Allow-Origin": {"*"},
+				"Connection":                  {"close"},
+				"Content-Type":                {"text/plain"},
+				"Strict-Transport-Security":   {apiFieldHSTS},
+				"Vary":                        {"Accept-Encoding"},
+			}
+			if diff := cmp.Diff(want, w.Header()); diff != "" {
+				t.Errorf("headers (-want +got):\n%s", diff)
+			}
+			if got := w.Body.String(); got != "500 Internal Server Error" {
+				t.Errorf("body: want %q, got %q", "500 Internal Server Error", got)
+			}
+		})
 	}
 }
