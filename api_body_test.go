@@ -11,12 +11,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	howhttptest "github.com/jmhodges/howsmyssl/howhttp/httptest"
 )
 
-// countingReader counts the bytes read through it, which for a request body
-// is how much of it the client's transport took to send.
+// countingReader counts the bytes read through it. On the client, for a
+// request body, that is how much of it the client's transport took to send.
 type countingReader struct {
 	r io.Reader
 	n *atomic.Int64
@@ -28,7 +29,23 @@ func (c countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func newAPIBodyTestServer(t *testing.T) *howhttptest.Server {
+// countingBody counts the bytes that the server's handlers read from a
+// request body.
+type countingBody struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (c countingBody) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// newAPIBodyTestServer starts a server with the site's handlers. If bodyReads
+// is not nil, the server sends on it, for each request, how many bytes of
+// the request body its handlers read, once they have returned.
+func newAPIBodyTestServer(t *testing.T, bodyReads chan<- int64) *howhttptest.Server {
 	stats := newStatusStats(new(expvar.Map).Init())
 	am := &allowMaps{
 		AllowTheseDomains: make(map[string]bool),
@@ -39,7 +56,16 @@ func newAPIBodyTestServer(t *testing.T) *howhttptest.Server {
 	ama.Store(am)
 	oa := newOriginAllower(ama, "testhostname", nullLogClient{}, new(expvar.Map).Init(), newTestLogger(t))
 	tm := tlsMux("", "www.howsmyssl.com", "", makeStaticHandler(stats), http.NotFound, oa, newTestLogger(t), newTestLogger(t))
-	srv := howhttptest.NewServer(tm)
+	h := http.Handler(tm)
+	if bodyReads != nil {
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := &atomic.Int64{}
+			r.Body = countingBody{r.Body, n}
+			tm.ServeHTTP(w, r)
+			bodyReads <- n.Load()
+		})
+	}
+	srv := howhttptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -62,13 +88,20 @@ func TestAPIDoesNotReadLargeBodies(t *testing.T) {
 	// mime/multipart writes the files of a large form into os.TempDir.
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-	srv := newAPIBodyTestServer(t)
+	bodyReads := make(chan int64, 1)
+	srv := newAPIBodyTestServer(t, bodyReads)
 
 	const bodySize = 48 << 20
-	// A transport sends some of a body before the server stops taking it:
-	// the HTTP/2 flow control window, and socket buffers. A server that
-	// reads the body takes all of a form, or 10MB of a URL-encoded one.
-	const maxSent = 6 << 20
+	// A server that reads the body takes all of a form, or 10MB of a
+	// URL-encoded one. The API's handlers should read no more than its small
+	// limit, far below this.
+	const maxRead = 1 << 20
+	// Over HTTP/2, the client sends little more of a body than the server's
+	// flow control window allows, so what the client sent also shows that
+	// the server didn't take the body. Over HTTP/1.1 it doesn't: the
+	// client's send buffer and the server's receive buffer in the kernel
+	// can hold several megabytes that the server never read.
+	const maxSentH2 = 6 << 20
 
 	multipartBody := func() (io.Reader, string) {
 		pr, pw := io.Pipe()
@@ -122,8 +155,16 @@ func TestAPIDoesNotReadLargeBodies(t *testing.T) {
 					}
 				}
 				c.CloseIdleConnections()
-				if n := sent.Load(); n > maxSent {
-					t.Errorf("the server took %d bytes of a %d byte body, want no more than %d", n, bodySize, maxSent)
+				select {
+				case n := <-bodyReads:
+					if n > maxRead {
+						t.Errorf("the server's handlers read %d bytes of a %d byte body, want no more than %d", n, bodySize, maxRead)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("the server's handlers didn't finish the request")
+				}
+				if n := sent.Load(); proto == "h2" && n > maxSentH2 {
+					t.Errorf("the server took %d bytes of a %d byte body, want no more than %d", n, bodySize, maxSentH2)
 				}
 				ents, err := os.ReadDir(tmp)
 				if err != nil {
@@ -142,7 +183,7 @@ func TestAPIDoesNotReadLargeBodies(t *testing.T) {
 // parameters as a small form, instead of in the query string, still gets
 // them read.
 func TestAPISmallFormBodyStillWorks(t *testing.T) {
-	srv := newAPIBodyTestServer(t)
+	srv := newAPIBodyTestServer(t, nil)
 	for _, proto := range []string{"http/1.1", "h2"} {
 		t.Run(proto, func(t *testing.T) {
 			c := apiBodyTestClient(srv, proto)
