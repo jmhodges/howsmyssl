@@ -23,8 +23,17 @@ jobs:
       fail-fast: false
       matrix:
         image:
+          - "system-images;android-28;google_apis;x86_64"
+          - "system-images;android-29;google_apis;x86_64"
+          - "system-images;android-30;google_apis;x86_64"
+          - "system-images;android-31;google_apis;x86_64"
+          - "system-images;android-33;google_apis;x86_64"
+          - "system-images;android-34;google_apis;x86_64"
           - "system-images;android-35;google_apis;x86_64"
+          - "system-images;android-36;google_apis;x86_64"
+          - "system-images;android-36.1;google_apis;x86_64"
           - "system-images;android-37.0;google_apis;x86_64"
+          - "system-images;android-37.2;google_apis_ps16k;x86_64"
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -53,6 +62,9 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
+
+      - name: Install the emulator's audio library
+        run: sudo apt-get update -q && sudo apt-get install -y -q libpulse0
 
       - name: Measure
         run: bash check/android-switch-check/measure.sh site check/android-switch-check out "${{ matrix.image }}"

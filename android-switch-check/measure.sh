@@ -25,6 +25,8 @@ PKG=org.howsmyssl.switchcheck
 SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 AVDM="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
 ADB="$ANDROID_HOME/platform-tools/adb"
+export ANDROID_AVD_HOME="$WORK/avd"
+mkdir -p "$ANDROID_AVD_HOME"
 
 # --- SDK packages ---------------------------------------------------------
 # No license is accepted here: this only works if the runner image's own
@@ -56,8 +58,10 @@ bash "$CHECK/build-apk.sh" "$CHECK" "$CA" "$WORK/apk" "$WORK/switchcheck.apk" > 
 
 # --- Boot the emulator ------------------------------------------------------
 abi=${IMG##*;}
-echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -f > "$OUT/avd-create.txt" 2>&1 \
+echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -f -p "$ANDROID_AVD_HOME/sc.avd" > "$OUT/avd-create.txt" 2>&1 \
   || { cat "$OUT/avd-create.txt"; echo "avd create failed"; exit 1; }
+"$ANDROID_HOME/emulator/emulator" -list-avds >> "$OUT/avd-create.txt" 2>&1
+ls -la "$ANDROID_AVD_HOME" >> "$OUT/avd-create.txt" 2>&1
 "$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader_indirect -memory 4096 -camera-back none -camera-front none \
   > "$OUT/emulator.log" 2>&1 &
@@ -72,6 +76,11 @@ done
 if [ $booted -ne 1 ]; then
   echo "emulator did not boot"; tail -40 "$OUT/emulator.log"; kill $emu 2>/dev/null; exit 1
 fi
+# sys.boot_completed can come before the package service answers.
+for _ in $(seq 1 60); do
+  "$ADB" shell pm path android 2>/dev/null | grep -q '^package:' && break
+  sleep 5
+done
 sleep 20
 "$ADB" shell input keyevent 82 >/dev/null 2>&1
 "$ADB" shell wm dismiss-keyguard >/dev/null 2>&1
@@ -91,8 +100,12 @@ sleep 20
   "$ADB" shell dumpsys webviewupdate 2>&1 | tr -d '\r' | head -30
 } > "$OUT/device.txt" 2>&1
 
-"$ADB" install -r -g "$WORK/switchcheck.apk" > "$OUT/install.txt" 2>&1 \
-  || { cat "$OUT/install.txt"; echo "install failed"; }
+inst=0
+for _ in 1 2 3 4 5; do
+  if "$ADB" install -r -g "$WORK/switchcheck.apk" >> "$OUT/install.txt" 2>&1; then inst=1; break; fi
+  sleep 20
+done
+[ $inst -eq 1 ] || { cat "$OUT/install.txt"; echo "install failed"; }
 "$ADB" reverse tcp:10443 tcp:10443 > "$OUT/reverse.txt" 2>&1
 "$ADB" reverse --list >> "$OUT/reverse.txt" 2>&1
 
