@@ -1,0 +1,17 @@
+package main
+
+import (
+	"os"
+	"time"
+)
+
+// Local check only, never committed: pin the rating clock from HOWSMYSSL_CLOCK.
+func init() {
+	if v := os.Getenv("HOWSMYSSL_CLOCK"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			panic(err)
+		}
+		ratingClock = func() time.Time { return t }
+	}
+}

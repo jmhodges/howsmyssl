@@ -1,0 +1,62 @@
+name: Windows switch check
+# Scratch measurement, not for main: rates Windows' own TLS clients against
+# main's server, run on the runner itself, just before and just after the
+# 2026-12-14 18:00 UTC switch. Uses no secrets and deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-wc7919
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Measure
+        shell: pwsh
+        run: ./check/windows-switch-check/measure.ps1 -Site site -Check check/windows-switch-check -Out out
+
+      - name: Print every output file
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse -File out | ForEach-Object {
+            "===== $($_.FullName.Substring((Resolve-Path out).Path.Length + 1))"
+            Get-Content -Raw $_.FullName
+          }
+
+      - name: Upload outputs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-switch-${{ matrix.os }}
+          path: out

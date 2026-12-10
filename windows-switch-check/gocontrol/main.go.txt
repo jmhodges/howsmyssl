@@ -1,0 +1,26 @@
+// Control client: Go's own crypto/tls offers X25519MLKEM768 by default, so
+// it should rate the same on both sides of the switch. It shows that the
+// server under test sees post-quantum groups when a client offers them.
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+)
+
+func main() {
+	resp, err := http.Get(os.Args[1])
+	if err != nil {
+		os.WriteFile(os.Args[2], []byte("ERROR: "+err.Error()), 0o644)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.WriteFile(os.Args[2], b, 0o644)
+}
