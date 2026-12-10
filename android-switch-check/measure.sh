@@ -76,6 +76,11 @@ done
 if [ $booted -ne 1 ]; then
   echo "emulator did not boot"; tail -40 "$OUT/emulator.log"; kill $emu 2>/dev/null; exit 1
 fi
+# sys.boot_completed can come before the package service answers.
+for _ in $(seq 1 60); do
+  "$ADB" shell pm path android 2>/dev/null | grep -q '^package:' && break
+  sleep 5
+done
 sleep 20
 "$ADB" shell input keyevent 82 >/dev/null 2>&1
 "$ADB" shell wm dismiss-keyguard >/dev/null 2>&1
@@ -95,8 +100,12 @@ sleep 20
   "$ADB" shell dumpsys webviewupdate 2>&1 | tr -d '\r' | head -30
 } > "$OUT/device.txt" 2>&1
 
-"$ADB" install -r -g "$WORK/switchcheck.apk" > "$OUT/install.txt" 2>&1 \
-  || { cat "$OUT/install.txt"; echo "install failed"; }
+inst=0
+for _ in 1 2 3 4 5; do
+  if "$ADB" install -r -g "$WORK/switchcheck.apk" >> "$OUT/install.txt" 2>&1; then inst=1; break; fi
+  sleep 20
+done
+[ $inst -eq 1 ] || { cat "$OUT/install.txt"; echo "install failed"; }
 "$ADB" reverse tcp:10443 tcp:10443 > "$OUT/reverse.txt" 2>&1
 "$ADB" reverse --list >> "$OUT/reverse.txt" 2>&1
 
