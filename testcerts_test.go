@@ -155,7 +155,8 @@ func readRSAKey(path string) (crypto.Signer, error) {
 
 // TestServedCertIsDevCertResigned pins what TestMain serves: the committed
 // development certificate's key, subject and names, signed by the committed
-// CA's key, with dates that cover now.
+// CA's key, with dates that cover now and end no later than TestMain's
+// re-signed copies do.
 func TestServedCertIsDevCertResigned(t *testing.T) {
 	served, err := serverConf.GetCertificate(&tls.ClientHelloInfo{ServerName: "localhost"})
 	if err != nil {
@@ -190,6 +191,12 @@ func TestServedCertIsDevCertResigned(t *testing.T) {
 		now := time.Now()
 		if now.Before(got.NotBefore) || now.After(got.NotAfter) {
 			t.Errorf("%s: valid %s to %s, which doesn't cover now (%s)", what, got.NotBefore, got.NotAfter, now)
+		}
+		// TestMain's copy expires testCertLifetime after it started. A later
+		// expiry, like the committed file's, means the tests aren't serving
+		// the re-signed copy, and would break once the committed one expires.
+		if got.NotAfter.After(now.Add(testCertLifetime)) {
+			t.Errorf("%s: expires %s, later than TestMain's re-signed copy can (%s); is the committed certificate (expiring %s) being served?", what, got.NotAfter, now.Add(testCertLifetime), committed.NotAfter)
 		}
 	}
 	checkSame("served leaf", leaf, committedLeaf)
