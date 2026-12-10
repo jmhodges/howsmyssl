@@ -55,7 +55,8 @@ printf 'module gocontrol\n\ngo 1.27.5\n' > "$WORK/gocontrol/go.mod"
 java -version > "$OUT/java-version.txt" 2>&1
 if [ -n "${5:-}" ]; then
   cp "$5" "$WORK/switchcheck.apk"
-  sha256sum "$WORK/switchcheck.apk" > "$OUT/apk-build.txt"
+  cp "$(dirname "$5")/probe.jar" "$WORK/probe.jar"
+  sha256sum "$WORK/switchcheck.apk" "$WORK/probe.jar" > "$OUT/apk-build.txt"
 else
   bash "$CHECK/build-apk.sh" "$CHECK" "$CA" "$WORK/apk" "$WORK/switchcheck.apk" > "$OUT/apk-build.txt" 2>&1 \
     || { cat "$OUT/apk-build.txt"; echo "apk build failed"; exit 1; }
@@ -74,8 +75,13 @@ printf 'disk.dataPartition.size=8G\nhw.ramSize=4096M\nvm.heapSize=576M\n' >> "$c
 grep -E '^(disk|hw\.ramSize|vm\.heapSize|hw\.device|hw\.lcd|image)' "$cfg" >> "$OUT/avd-create.txt"
 "$ANDROID_HOME/emulator/emulator" -list-avds >> "$OUT/avd-create.txt" 2>&1
 ls -la "$ANDROID_AVD_HOME" >> "$OUT/avd-create.txt" 2>&1
+# On the Android 16 QPR2 and 17 images, SurfaceFlinger died under
+# swiftshader_indirect and took the system server with it.
+gpu=swiftshader_indirect
+case "$IMG" in *android-36.1*|*android-37*) gpu=swangle_indirect ;; esac
+echo "gpu=$gpu" > "$OUT/gpu.txt"
 "$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -partition-size 8192 \
-  -gpu swiftshader_indirect -memory 4096 -camera-back none -camera-front none \
+  -gpu $gpu -memory 4096 -camera-back none -camera-front none \
   > "$OUT/emulator.log" 2>&1 &
 emu=$!
 "$ADB" start-server
@@ -136,6 +142,8 @@ fi
   echo "--- user state"
   "$ADB" shell am get-started-user-state 0
 } > "$OUT/package-state.txt" 2>&1
+"$ADB" push "$WORK/probe.jar" /data/local/tmp/probe.jar > "$OUT/probe-copy.txt" 2>&1
+"$ADB" push "$CA" /data/local/tmp/devca.pem >> "$OUT/probe-copy.txt" 2>&1
 "$ADB" reverse tcp:10443 tcp:10443 > "$OUT/reverse.txt" 2>&1
 "$ADB" reverse --list >> "$OUT/reverse.txt" 2>&1
 
@@ -158,6 +166,14 @@ for label in 1759 1801; do
   done
   if [ $up -ne 1 ]; then echo "server did not start for $clk"; kill $srv; exit 1; fi
 
+  # Headless: the platform's Conscrypt from app_process, no app needed.
+  for _ in 1 2 3; do
+    "$ADB" shell "CLASSPATH=/data/local/tmp/probe.jar app_process /system/bin org.howsmyssl.switchcheck.Probe $URL /data/local/tmp/devca.pem" \
+      > "$dir/headless.json" 2> "$dir/headless.meta.txt"
+    grep -q '"rating"' "$dir/headless.json" && break
+    sleep 15
+  done
+
   "$ADB" shell am force-stop $PKG
   "$ADB" shell run-as $PKG sh -c "'rm -f files/$label-*'" > /dev/null 2>&1
   for _ in 1 2 3; do
@@ -166,7 +182,7 @@ for label in 1759 1801; do
     sleep 15
   done
   done_=0
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 90); do
     if "$ADB" shell run-as $PKG ls files/ 2>/dev/null | tr -d '\r' | grep -qx "$label-done"; then done_=1; break; fi
     sleep 2
   done

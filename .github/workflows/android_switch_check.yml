@@ -50,7 +50,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: switchcheck-apk
-          path: ${{ runner.temp }}/switchcheck.apk
+          path: |
+            ${{ runner.temp }}/switchcheck.apk
+            ${{ runner.temp }}/probe.jar
           retention-days: 3
 
   measure:
@@ -66,9 +68,10 @@ jobs:
           - "system-images;android-28;google_apis;x86_64"
           - "system-images;android-29;google_apis;x86_64"
           - "system-images;android-30;google_apis;x86_64"
-          # android-31's Google APIs image asks for the SDK preview
-          # license, which this check does not accept; 32 is Android 12L.
-          - "system-images;android-32;google_apis;x86_64"
+          # android-31's and 32's Google APIs images ask for the SDK
+          # preview license, which this check does not accept; the Play
+          # Store image of 31 doesn't.
+          - "system-images;android-31;google_apis_playstore;x86_64"
           - "system-images;android-33;google_apis;x86_64"
           - "system-images;android-34;google_apis;x86_64"
           - "system-images;android-35;google_apis;x86_64"

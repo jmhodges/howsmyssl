@@ -5,7 +5,7 @@ import sys
 
 out = sys.argv[1]
 clocks = {"at-1759": "2026-12-14T17:59:00Z", "at-1801": "2026-12-14T18:01:00Z"}
-clients = ["https", "okhttp", "webview", "go-control"]
+clients = ["headless", "https", "okhttp", "webview", "go-control"]
 
 
 def read(path):
@@ -34,7 +34,7 @@ for d, clk in clocks.items():
     for c in clients:
         base = os.path.join(out, d, c)
         meta = read(base + ".meta.txt")
-        keep = [l for l in meta.splitlines() if l.split("=", 1)[0] in ("cipher_suite", "protocol", "webview_package", "ssl_error_proceeded", "load_error", "timeout")]
+        keep = [l for l in meta.splitlines() if l.split("=", 1)[0] in ("cipher_suite", "sslcontext_provider", "protocol", "webview_package", "ssl_error_proceeded", "load_error", "timeout")]
         row = [clk, c, "", "", "", "", "; ".join(keep), ""]
         raw = read(base + ".json")
         try:

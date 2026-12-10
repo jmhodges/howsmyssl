@@ -62,4 +62,13 @@ keytool -genkeypair -keystore "$W/debug.ks" -storepass android -keypass android 
   -keyalg RSA -keysize 2048 -validity 30 -dname CN=switchcheck >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$W/debug.ks" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$W/aligned.apk"
-ls -l "$APK" "$W"/dex
+# The headless probe, for app_process.
+rm -rf "$W/probe-classes" "$W/probe-dex"
+mkdir -p "$W/probe-classes" "$W/probe-dex"
+javac -nowarn -source 8 -target 8 -bootclasspath "$AJ" -d "$W/probe-classes" "$HERE/app/probe/Probe.java"
+(cd "$W/probe-classes" && jar cf "$W/probe-classes.jar" .)
+"$BT/d8" --release --min-api 24 --lib "$AJ" --output "$W/probe-dex" "$W/probe-classes.jar"
+PROBE="$(dirname "$APK")/probe.jar"
+rm -f "$PROBE"
+(cd "$W/probe-dex" && zip -q "$PROBE" classes.dex)
+ls -l "$APK" "$PROBE" "$W"/dex
