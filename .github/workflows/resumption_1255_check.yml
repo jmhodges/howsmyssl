@@ -1,0 +1,69 @@
+name: Resumption check for pull request 1255
+# Scratch measurement, not for main: asks whether pull request 1255 changes the
+# session_ticket_supported answer the desktop browsers on GitHub's runner
+# images get on first and resumed connections. Builds main and the pull
+# request's head and runs each on the runner itself. Uses no secrets and
+# deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-yn0pz6
+    paths:
+      - "resumption-1255-check/**"
+      - ".github/workflows/resumption_1255_check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site-main
+          persist-credentials: false
+
+      - name: Check out pull request 1255's head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0f8d3e0f19605ecf81d786dcf18cdae53b786e61
+          path: site-pr
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site-main/go.mod
+          cache: false
+
+      - name: Measure
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I check/resumption-1255-check/measure.py site-main site-pr check/resumption-1255-check out
+
+      - name: Print every output file but the captures
+        if: always()
+        shell: bash
+        run: |
+          cd out && find . -type f ! -name '*.pcap' | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
