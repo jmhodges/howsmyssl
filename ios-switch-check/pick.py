@@ -1,7 +1,6 @@
 """Picks which iOS simulator runtimes to measure, and a device for each.
 
-For each major iOS version the image carries, the newest and the oldest
-available runtime. Prints "<runtime id> <version> <device udid>" lines,
+Every available iOS runtime the image carries. Prints "<runtime id> <version> <device udid>" lines,
 creating an iPhone device where the image has none for a runtime.
 """
 import json
@@ -19,15 +18,7 @@ ios = [r for r in runtimes
        if (r.get("platform") == "iOS" or ".SimRuntime.iOS-" in r.get("identifier", "")) and r.get("isAvailable")]
 for r in ios:
     print("available:", r["identifier"], r["version"], r.get("buildversion", ""), file=sys.stderr)
-by_major = {}
-for r in ios:
-    by_major.setdefault(r["version"].split(".")[0], []).append(r)
-picked = []
-for m in sorted(by_major, key=int):
-    rs = sorted(by_major[m], key=lambda r: vkey(r["version"]))
-    picked.append(rs[-1])
-    if len(rs) > 1:
-        picked.append(rs[0])
+picked = sorted(ios, key=lambda r: vkey(r["version"]))
 for r in picked:
     rid = r["identifier"]
     phones = [d for d in devices.get(rid, []) if d.get("isAvailable") and "iPhone" in d["name"]]
