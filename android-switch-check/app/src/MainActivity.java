@@ -41,10 +41,6 @@ import java.security.Security;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-
 public class MainActivity extends Activity {
   static final String TAG = "HSSC";
   static final String URL_CHECK = "https://localhost:10443/a/check";
@@ -119,26 +115,21 @@ public class MainActivity extends Activity {
   }
 
   private void runOkHttp() {
-    StringBuilder meta = new StringBuilder("engine=OkHttp 4.12.0 defaults (over platform Conscrypt)\n");
+    // OkHttpProbe is compiled in only when the OkHttp jars could be fetched.
+    String meta;
     try {
-      OkHttpClient client = new OkHttpClient();
-      Request req = new Request.Builder().url(URL_CHECK).build();
-      Response resp = client.newCall(req).execute();
-      try {
-        meta.append("http_status=").append(resp.code()).append('\n');
-        meta.append("protocol=").append(resp.protocol()).append('\n');
-        if (resp.handshake() != null) {
-          meta.append("tls_version=").append(resp.handshake().tlsVersion().javaName()).append('\n');
-          meta.append("cipher_suite=").append(resp.handshake().cipherSuite().javaName()).append('\n');
-        }
-        write("okhttp.json", resp.body().string());
-      } finally {
-        resp.close();
+      String[] r = (String[]) Class.forName("org.howsmyssl.switchcheck.OkHttpProbe")
+          .getMethod("run", String.class).invoke(null, URL_CHECK);
+      meta = r[0];
+      if (r[1] != null) {
+        write("okhttp.json", r[1]);
       }
+    } catch (ClassNotFoundException e) {
+      meta = "engine=OkHttp\nerror=not built into this app (OkHttp jars not fetched)\n";
     } catch (Throwable t) {
-      meta.append("error=").append(stack(t)).append('\n');
+      meta = "engine=OkHttp\nerror=" + stack(t) + "\n";
     }
-    write("okhttp.meta.txt", meta.toString());
+    write("okhttp.meta.txt", meta);
   }
 
   private void runWebView(Handler ui) {
@@ -237,7 +228,7 @@ public class MainActivity extends Activity {
     return b.toString("UTF-8");
   }
 
-  private static String stack(Throwable t) {
+  static String stack(Throwable t) {
     StringWriter w = new StringWriter();
     t.printStackTrace(new PrintWriter(w));
     return w.toString().replace('\n', ' ');
