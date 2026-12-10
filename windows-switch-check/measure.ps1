@@ -45,6 +45,7 @@ Save-Native 'reg-netfx.txt' {
   cmd /c 'reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319" 2>&1'
   cmd /c 'reg query "HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" /v Release 2>&1'
 }
+Save-Native 'cng-ecc-curves.txt' { certutil -displayEccCurve }
 Save-Native 'curl-version.txt' { & "$env:SystemRoot\System32\curl.exe" -V }
 Save-Native 'dotnet-info.txt' { dotnet --list-sdks; dotnet --list-runtimes }
 Save-Native 'go-version.txt' { go version }
@@ -78,9 +79,19 @@ $uri = 'https://localhost:10443/a/check'
 $irm = Join-Path $Check 'client-irm.ps1'
 $times = [ordered]@{ '1759' = '2026-12-14T17:59:00Z'; '1801' = '2026-12-14T18:01:00Z' }
 $rows = @()
+foreach ($phase in 'image-as-is', 'policy-removed') {
+if ($phase -eq 'policy-removed') {
+  # GitHub's images set a Group Policy curve list (NistP384, NistP256) over
+  # Windows' own default list. Remove that policy and measure again, to see
+  # what Schannel offers without it. Whether Schannel picks the change up
+  # without a reboot is recorded by the groups the clients then offer.
+  Remove-Item -Recurse -Force 'HKLM:\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002' -ErrorAction SilentlyContinue
+  Save-Native 'policy-removed-ecc-curves.txt' { try { Get-TlsEccCurve } catch { "Get-TlsEccCurve failed: $_" } }
+  Save-Native 'policy-removed-reg-ssl-policy.txt' { cmd /c 'reg query "HKLM\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL" /s 2>&1' }
+}
 foreach ($label in $times.Keys) {
   $clk = $times[$label]
-  $dir = Join-Path $Out "at-$label"
+  $dir = Join-Path $Out "$phase\at-$label"
   New-Item -ItemType Directory -Force $dir | Out-Null
   $env:HOWSMYSSL_CLOCK = $clk
   $srv = Start-Process -FilePath $exe -WorkingDirectory $Site -PassThru -NoNewWindow `
@@ -119,7 +130,7 @@ foreach ($label in $times.Keys) {
 
   foreach ($c in 'curl-exe', 'powershell51', 'pwsh7', 'dotnet-httpclient', 'go-control') {
     $p = Join-Path $dir "$c.json"
-    $row = [ordered]@{ image = $env:ImageOS; build = "$($cv.CurrentBuild).$($cv.UBR)"; clock = $clk; client = $c; rating = ''; tls_version = ''; post_quantum = ''; groups = ''; error = '' }
+    $row = [ordered]@{ phase = $phase; image = $env:ImageOS; build = "$($cv.CurrentBuild).$($cv.UBR)"; clock = $clk; client = $c; rating = ''; tls_version = ''; post_quantum = ''; groups = ''; error = '' }
     try {
       $j = Get-Content -Raw $p | ConvertFrom-Json
       $row.rating = $j.rating; $row.tls_version = $j.tls_version
@@ -133,6 +144,7 @@ foreach ($label in $times.Keys) {
     }
     $rows += [pscustomobject]$row
   }
+}
 }
 
 $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $Out 'results.csv')
