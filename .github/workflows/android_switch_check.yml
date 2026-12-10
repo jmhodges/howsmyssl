@@ -66,7 +66,9 @@ jobs:
           - "system-images;android-28;google_apis;x86_64"
           - "system-images;android-29;google_apis;x86_64"
           - "system-images;android-30;google_apis;x86_64"
-          - "system-images;android-31;google_apis;x86_64"
+          # android-31's Google APIs image asks for the SDK preview
+          # license, which this check does not accept; 32 is Android 12L.
+          - "system-images;android-32;google_apis;x86_64"
           - "system-images;android-33;google_apis;x86_64"
           - "system-images;android-34;google_apis;x86_64"
           - "system-images;android-35;google_apis;x86_64"

@@ -93,6 +93,12 @@ for _ in $(seq 1 60); do
   "$ADB" shell pm path android 2>/dev/null | grep -q '^package:' && break
   sleep 5
 done
+# And the user must be unlocked before an ordinary app's activity resolves.
+for _ in $(seq 1 60); do
+  "$ADB" shell am get-started-user-state 0 2>/dev/null | grep -q RUNNING_UNLOCKED && break
+  sleep 5
+done
+"$ADB" shell am get-started-user-state 0 > "$OUT/user-state.txt" 2>&1
 sleep 20
 "$ADB" shell input keyevent 82 >/dev/null 2>&1
 "$ADB" shell wm dismiss-keyguard >/dev/null 2>&1
@@ -122,6 +128,14 @@ if [ $inst -ne 1 ]; then
   "$ADB" logcat -d -b crash > "$OUT/crash-buffer.txt" 2>&1
   "$ADB" logcat -d | grep -iE 'system_server|watchdog|FATAL EXCEPTION IN SYSTEM|OutOfMemory' | tail -80 > "$OUT/system-server.txt" 2>&1
 fi
+{
+  echo "--- resolve-activity"
+  "$ADB" shell cmd package resolve-activity --brief -n $PKG/.MainActivity
+  echo "--- dumpsys package (head)"
+  "$ADB" shell dumpsys package $PKG | head -80
+  echo "--- user state"
+  "$ADB" shell am get-started-user-state 0
+} > "$OUT/package-state.txt" 2>&1
 "$ADB" reverse tcp:10443 tcp:10443 > "$OUT/reverse.txt" 2>&1
 "$ADB" reverse --list >> "$OUT/reverse.txt" 2>&1
 
@@ -146,7 +160,11 @@ for label in 1759 1801; do
 
   "$ADB" shell am force-stop $PKG
   "$ADB" shell run-as $PKG sh -c "'rm -f files/$label-*'" > /dev/null 2>&1
-  "$ADB" shell am start -W -n $PKG/.MainActivity --es tag $label > "$dir/am-start.txt" 2>&1
+  for _ in 1 2 3; do
+    "$ADB" shell am start -W -n $PKG/.MainActivity --es tag $label >> "$dir/am-start.txt" 2>&1
+    grep -q "^Error" "$dir/am-start.txt" || break
+    sleep 15
+  done
   done_=0
   for _ in $(seq 1 60); do
     if "$ADB" shell run-as $PKG ls files/ 2>/dev/null | tr -d '\r' | grep -qx "$label-done"; then done_=1; break; fi
