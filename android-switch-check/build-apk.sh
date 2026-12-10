@@ -14,9 +14,11 @@ BT="$ANDROID_HOME/build-tools/36.0.0"
 AJ="$ANDROID_HOME/platforms/android-36/android.jar"
 
 mkdir -p "$W/jars"
+sleep $((RANDOM % 40))
 while read -r sum path; do
   f="$W/jars/$(basename "$path")"
-  curl -fsSL --retry 3 -o "$f" "https://repo1.maven.org/maven2/$path"
+  # Maven Central answers 429 when many jobs of this matrix ask at once.
+  curl -fsSL --retry 8 --retry-delay 20 --retry-all-errors -o "$f" "https://repo1.maven.org/maven2/$path"
   echo "$sum  $f" | sha256sum -c -
 done <<'SUMS'
 b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0 com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0.jar

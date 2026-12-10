@@ -60,9 +60,13 @@ bash "$CHECK/build-apk.sh" "$CHECK" "$CA" "$WORK/apk" "$WORK/switchcheck.apk" > 
 abi=${IMG##*;}
 echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -f -p "$ANDROID_AVD_HOME/sc.avd" > "$OUT/avd-create.txt" 2>&1 \
   || { cat "$OUT/avd-create.txt"; echo "avd create failed"; exit 1; }
+# Newer images run out of room on the default data partition (the first
+# Android 16 QPR and 17 runs failed with "not enough space").
+printf 'disk.dataPartition.size=8G\nhw.ramSize=4096\n' >> "$ANDROID_AVD_HOME/sc.avd/config.ini"
+cat "$ANDROID_AVD_HOME/sc.avd/config.ini" >> "$OUT/avd-create.txt"
 "$ANDROID_HOME/emulator/emulator" -list-avds >> "$OUT/avd-create.txt" 2>&1
 ls -la "$ANDROID_AVD_HOME" >> "$OUT/avd-create.txt" 2>&1
-"$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot \
+"$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -partition-size 8192 \
   -gpu swiftshader_indirect -memory 4096 -camera-back none -camera-front none \
   > "$OUT/emulator.log" 2>&1 &
 emu=$!
