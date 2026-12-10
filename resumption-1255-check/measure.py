@@ -85,7 +85,7 @@ for name, site in SITES.items():
         log(outp)
         sys.exit("server build failed: " + name)
 
-d = os.path.join(WORK, "hellocap")
+d = os.path.join(WORK, "hellocap-src")
 os.makedirs(d, exist_ok=True)
 shutil.copy(os.path.join(CHECK, "hellocap", "main.go.txt"), os.path.join(d, "main.go"))
 with open(os.path.join(d, "go.mod"), "w") as f:
