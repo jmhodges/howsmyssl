@@ -76,9 +76,10 @@ grep -E '^(disk|hw\.ramSize|vm\.heapSize|hw\.device|hw\.lcd|image)' "$cfg" >> "$
 "$ANDROID_HOME/emulator/emulator" -list-avds >> "$OUT/avd-create.txt" 2>&1
 ls -la "$ANDROID_AVD_HOME" >> "$OUT/avd-create.txt" 2>&1
 # On the Android 16 QPR2 and 17 images, SurfaceFlinger died under
-# swiftshader_indirect and took the system server with it.
+# swiftshader_indirect and swangle_indirect, taking the system server with
+# it; try rendering inside the guest instead.
 gpu=swiftshader_indirect
-case "$IMG" in *android-36.1*|*android-37*) gpu=swangle_indirect ;; esac
+case "$IMG" in *android-36.1*|*android-37*) gpu=guest ;; esac
 echo "gpu=$gpu" > "$OUT/gpu.txt"
 "$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -partition-size 8192 \
   -gpu $gpu -memory 4096 -camera-back none -camera-front none \

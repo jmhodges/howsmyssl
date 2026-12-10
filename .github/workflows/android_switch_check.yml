@@ -70,8 +70,8 @@ jobs:
           - "system-images;android-30;google_apis;x86_64"
           # android-31's and 32's Google APIs images ask for the SDK
           # preview license, which this check does not accept; the Play
-          # Store image of 31 doesn't.
-          - "system-images;android-31;google_apis_playstore;x86_64"
+          # Store image of 31 asks for the ARM translation license, so no
+          # Android 12 image is measured.
           - "system-images;android-33;google_apis;x86_64"
           - "system-images;android-34;google_apis;x86_64"
           - "system-images;android-35;google_apis;x86_64"
