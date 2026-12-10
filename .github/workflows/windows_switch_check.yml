@@ -6,6 +6,10 @@ on:
   push:
     branches:
       - claude/project-thread-wc7919
+    # Only its own scripts, so changes for other checks on this branch
+    # don't rerun the Windows jobs.
+    paths:
+      - "windows-switch-check/**"
   workflow_dispatch:
 
 permissions:
