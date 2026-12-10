@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Trust the repository's development CA (copied in as raw/devca at build
+     time) on top of the system's roots. Changes trust only, not the TLS
+     settings a client offers. -->
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false">
+    <trust-anchors>
+      <certificates src="system" />
+      <certificates src="@raw/devca" />
+    </trust-anchors>
+  </base-config>
+</network-security-config>

@@ -1,0 +1,69 @@
+name: Android switch check
+# Scratch measurement, not for main: rates Android's own TLS clients
+# (HttpsURLConnection on the platform's Conscrypt, OkHttp's defaults, and a
+# WebView) on emulators against main's server, run on the runner itself,
+# just before and just after the 2026-12-14 18:00 UTC switch. Uses no
+# secrets and deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-wc7919
+    paths:
+      - "android-switch-check/**"
+      - ".github/workflows/android_switch_check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.image }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - "system-images;android-35;google_apis;x86_64"
+          - "system-images;android-37.0;google_apis;x86_64"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Measure
+        run: bash check/android-switch-check/measure.sh site check/android-switch-check out "${{ matrix.image }}"
+
+      - name: Print every output file
+        if: always()
+        run: |
+          cd out && find . -type f ! -name emulator.log | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
+          echo "===== ./emulator.log (last 60 lines)"
+          tail -60 emulator.log
