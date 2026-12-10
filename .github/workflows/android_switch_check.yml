@@ -17,8 +17,48 @@ permissions:
   contents: read
 
 jobs:
+  build-apk:
+    # Built once: Maven Central answers 429 when every emulator job fetches
+    # OkHttp at the same moment.
+    name: Build the test app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out main (for the development CA)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Install the SDK build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;36.0.0" "platforms;android-36" < /dev/null | tail -3
+
+      - name: Build
+        run: |
+          bash check/android-switch-check/build-apk.sh check/android-switch-check site/config/development_ca_cert.pem "$RUNNER_TEMP/apk" "$RUNNER_TEMP/switchcheck.apk"
+          sha256sum "$RUNNER_TEMP/switchcheck.apk"
+
+      - name: Keep the app for the emulator jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: switchcheck-apk
+          path: ${{ runner.temp }}/switchcheck.apk
+          retention-days: 3
+
   measure:
     name: Measure (${{ matrix.image }})
+    needs: build-apk
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -66,8 +106,19 @@ jobs:
       - name: Install the emulator's audio library
         run: sudo apt-get update -q && sudo apt-get install -y -q libpulse0
 
+      - name: Fetch the test app built above
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[] | select(.name=="switchcheck-apk") | .archive_download_url')
+          gh api "$url" > "$RUNNER_TEMP/apk.zip"
+          unzip -o "$RUNNER_TEMP/apk.zip" -d "$RUNNER_TEMP/apkdl"
+          sha256sum "$RUNNER_TEMP/apkdl/switchcheck.apk"
+
       - name: Measure
-        run: bash check/android-switch-check/measure.sh site check/android-switch-check out "${{ matrix.image }}"
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: bash check/android-switch-check/measure.sh site check/android-switch-check out "$IMAGE" "$RUNNER_TEMP/apkdl/switchcheck.apk"
 
       - name: Print every output file
         if: always()

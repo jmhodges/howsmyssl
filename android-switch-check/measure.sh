@@ -9,7 +9,7 @@
 # Yes, this is shell, and I feel a bit bad about it. It only runs programs
 # and saves what they print; the summary table is Python.
 #
-# Usage: measure.sh <checkout of main> <this directory> <out dir> <system image>
+# Usage: measure.sh <checkout of main> <this directory> <out dir> <system image> [prebuilt apk]
 set -uo pipefail
 
 SITE=$(cd "$1" && pwd)
@@ -53,17 +53,25 @@ printf 'module gocontrol\n\ngo 1.27.5\n' > "$WORK/gocontrol/go.mod"
 
 # --- Build the test app -------------------------------------------------------
 java -version > "$OUT/java-version.txt" 2>&1
-bash "$CHECK/build-apk.sh" "$CHECK" "$CA" "$WORK/apk" "$WORK/switchcheck.apk" > "$OUT/apk-build.txt" 2>&1 \
-  || { cat "$OUT/apk-build.txt"; echo "apk build failed"; exit 1; }
+if [ -n "${5:-}" ]; then
+  cp "$5" "$WORK/switchcheck.apk"
+  sha256sum "$WORK/switchcheck.apk" > "$OUT/apk-build.txt"
+else
+  bash "$CHECK/build-apk.sh" "$CHECK" "$CA" "$WORK/apk" "$WORK/switchcheck.apk" > "$OUT/apk-build.txt" 2>&1 \
+    || { cat "$OUT/apk-build.txt"; echo "apk build failed"; exit 1; }
+fi
 
 # --- Boot the emulator ------------------------------------------------------
 abi=${IMG##*;}
-echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -f -p "$ANDROID_AVD_HOME/sc.avd" > "$OUT/avd-create.txt" 2>&1 \
+echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -d pixel_6 -f -p "$ANDROID_AVD_HOME/sc.avd" > "$OUT/avd-create.txt" 2>&1 \
   || { cat "$OUT/avd-create.txt"; echo "avd create failed"; exit 1; }
-# Newer images run out of room on the default data partition (the first
-# Android 16 QPR and 17 runs failed with "not enough space").
-printf 'disk.dataPartition.size=8G\nhw.ramSize=4096\n' >> "$ANDROID_AVD_HOME/sc.avd/config.ini"
-cat "$ANDROID_AVD_HOME/sc.avd/config.ini" >> "$OUT/avd-create.txt"
+# Newer images need more than avdmanager's bare defaults (800M of data,
+# 96M of RAM, a 64M heap): the first Android 16 QPR and 17 runs ran out of
+# room and their system server never settled.
+cfg="$ANDROID_AVD_HOME/sc.avd/config.ini"
+sed -i -E '/^(disk\.dataPartition\.size|hw\.ramSize|vm\.heapSize)=/d' "$cfg"
+printf 'disk.dataPartition.size=8G\nhw.ramSize=4096M\nvm.heapSize=576M\n' >> "$cfg"
+grep -E '^(disk|hw\.ramSize|vm\.heapSize|hw\.device|hw\.lcd|image)' "$cfg" >> "$OUT/avd-create.txt"
 "$ANDROID_HOME/emulator/emulator" -list-avds >> "$OUT/avd-create.txt" 2>&1
 ls -la "$ANDROID_AVD_HOME" >> "$OUT/avd-create.txt" 2>&1
 "$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -partition-size 8192 \
@@ -109,7 +117,11 @@ for _ in 1 2 3 4 5; do
   if "$ADB" install -r -g "$WORK/switchcheck.apk" >> "$OUT/install.txt" 2>&1; then inst=1; break; fi
   sleep 20
 done
-[ $inst -eq 1 ] || { cat "$OUT/install.txt"; echo "install failed"; }
+if [ $inst -ne 1 ]; then
+  echo "install failed"
+  "$ADB" logcat -d -b crash > "$OUT/crash-buffer.txt" 2>&1
+  "$ADB" logcat -d | grep -iE 'system_server|watchdog|FATAL EXCEPTION IN SYSTEM|OutOfMemory' | tail -80 > "$OUT/system-server.txt" 2>&1
+fi
 "$ADB" reverse tcp:10443 tcp:10443 > "$OUT/reverse.txt" 2>&1
 "$ADB" reverse --list >> "$OUT/reverse.txt" 2>&1
 
