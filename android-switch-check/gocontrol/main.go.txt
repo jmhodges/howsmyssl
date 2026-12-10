@@ -1,0 +1,44 @@
+// Control client: Go's own crypto/tls offers X25519MLKEM768 by default, so
+// it should rate the same on both sides of the switch. It shows that the
+// server under test sees post-quantum groups when a client offers them.
+//
+// Usage: gocontrol <url> <out-file> <ca.pem>
+//
+// On macOS, Go verifies through the system unless RootCAs is set, so the
+// dev CA is given as this client's only root.
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+)
+
+func main() {
+	pem, err := os.ReadFile(os.Args[3])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		fmt.Fprintln(os.Stderr, "no certificate in", os.Args[3])
+		os.Exit(1)
+	}
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	resp, err := c.Get(os.Args[1])
+	if err != nil {
+		os.WriteFile(os.Args[2], []byte("ERROR: "+err.Error()), 0o644)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.WriteFile(os.Args[2], b, 0o644)
+}
