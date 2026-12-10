@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"expvar"
 	"flag"
 	"fmt"
@@ -583,12 +584,28 @@ func makeStaticHandler(stats *statusStats) http.HandlerFunc {
 	if err != nil {
 		log.Fatalf("unable to create static file sub-filesystem: %s", err)
 	}
-	h := http.StripPrefix("/s/", http.FileServer(http.FS(sub)))
+	h := http.StripPrefix("/s/", http.FileServer(http.FS(notFoundOnInvalidPath{sub})))
 	return func(w http.ResponseWriter, r *http.Request) {
 		staticRequests.Add(1)
 		w = &statWriter{w: w, stats: stats}
 		h.ServeHTTP(w, r)
 	}
+}
+
+// notFoundOnInvalidPath is an fs.FS that answers a name fs.ValidPath refuses,
+// like one that isn't valid UTF-8 ("/s/%ff"), with fs.ErrNotExist instead of
+// the fs.ErrInvalid that fs.Sub gives. http.FileServer turns fs.ErrInvalid into
+// a 500, and a request for a file we don't have is a 404.
+type notFoundOnInvalidPath struct {
+	fs.FS
+}
+
+func (f notFoundOnInvalidPath) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	if errors.Is(err, fs.ErrInvalid) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return file, err
 }
 
 func ratingSpan(r rating) template.HTML {
