@@ -1,0 +1,60 @@
+name: Browsers switch check
+# Scratch measurement, not for main: rates the desktop browsers on GitHub's
+# runner images (Chrome, Edge, Firefox, Safari) against main's server, run on
+# the runner itself, just before and just after the 2026-12-14 18:00 UTC
+# switch. Uses no secrets and deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-wc7919
+    paths:
+      - "browsers-switch-check/**"
+      - ".github/workflows/browsers_switch_check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is macOS 26; macos-15 is the oldest GitHub still offers.
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Measure
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I check/browsers-switch-check/measure.py site check/browsers-switch-check out
+
+      - name: Print every output file but the captures
+        if: always()
+        shell: bash
+        run: |
+          cd out && find . -type f ! -name '*.pcap' | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
