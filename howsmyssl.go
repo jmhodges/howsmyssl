@@ -722,7 +722,10 @@ func (lw *logResponseWriter) loggedStatus() int {
 type acmeRedirect string
 
 func (a acmeRedirect) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
+	// The path goes into Location as the client escaped it. r.URL.Path is
+	// decoded, so "%3F" or "%2F" there would change where the redirect goes,
+	// and "%00" would put a raw control byte in the header.
+	p := r.URL.EscapedPath()
 	if string(a) == "" {
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusNotFound)
