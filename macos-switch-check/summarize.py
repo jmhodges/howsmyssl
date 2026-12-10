@@ -5,7 +5,15 @@ import sys
 
 out = sys.argv[1]
 clocks = {"at-1759": "2026-12-14T17:59:00Z", "at-1801": "2026-12-14T18:01:00Z"}
-clients = ["curl", "urlsession", "nwconn", "go-control"]
+clients = [
+    "curl",
+    "urlsession",
+    "nwconn",
+    "urlsession-othersdk",
+    "nwconn-othersdk",
+    "safari",
+    "go-control",
+]
 
 
 def read(path):

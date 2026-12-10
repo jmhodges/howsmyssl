@@ -52,6 +52,48 @@ swiftc -swift-version 5 -O "$CHECK/urlsession.swift" -o "$WORK/urlsession" > "$O
 swiftc -swift-version 5 -O "$CHECK/nwconn.swift" -o "$WORK/nwconn" > "$OUT/swift-build-nwconn.txt" 2>&1 \
   || { cat "$OUT/swift-build-nwconn.txt"; echo "nwconn build failed"; }
 
+# Apple can tie new behaviour to the SDK a program was built with, not only
+# to the OS it runs on. Build the same two clients again with another
+# installed Xcode whose SDK has a different major version: the oldest on a
+# newer OS, the newest on an older one.
+def_sdk=$(xcrun --show-sdk-version)
+alt=""
+alt_sdk=""
+for x in /Applications/Xcode_*.app; do
+  [ -d "$x" ] || continue
+  v=$(DEVELOPER_DIR="$x/Contents/Developer" xcrun --sdk macosx --show-sdk-version 2>/dev/null)
+  echo "$x SDK $v" >> "$OUT/xcodes.txt"
+  [ -n "$v" ] || continue
+  [ "${v%%.*}" = "${def_sdk%%.*}" ] && continue
+  if [ -z "$alt" ]; then alt=$x; alt_sdk=$v; continue; fi
+  if [ "${def_sdk%%.*}" -ge 26 ]; then
+    [ "$(printf '%s\n%s\n' "$v" "$alt_sdk" | sort -V | head -1)" = "$v" ] && { alt=$x; alt_sdk=$v; }
+  else
+    [ "$(printf '%s\n%s\n' "$v" "$alt_sdk" | sort -V | tail -1)" = "$v" ] && { alt=$x; alt_sdk=$v; }
+  fi
+done
+echo "default SDK $def_sdk; other Xcode: ${alt:-none} SDK ${alt_sdk:-none}" >> "$OUT/xcodes.txt"
+if [ -n "$alt" ]; then
+  for c in urlsession nwconn; do
+    DEVELOPER_DIR="$alt/Contents/Developer" xcrun swiftc -swift-version 5 -O "$CHECK/$c.swift" -o "$WORK/$c-othersdk" \
+      > "$OUT/swift-build-$c-othersdk.txt" 2>&1 || echo "$c other-SDK build failed"
+  done
+fi
+for b in urlsession nwconn urlsession-othersdk nwconn-othersdk; do
+  [ -x "$WORK/$b" ] && { echo "== $b"; otool -l "$WORK/$b" | grep -A4 LC_BUILD_VERSION; }
+done > "$OUT/client-build-sdks.txt" 2>&1
+
+# Safari, driven by safaridriver. It needs a one-time sudo to allow remote
+# automation; if that fails, Safari is simply not measured.
+{
+  echo "Safari $(defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString 2>&1)"
+  limit 60 sudo safaridriver --enable
+  echo "enable exit $?"
+} > "$OUT/safari-setup.txt" 2>&1
+safaridriver -p 4444 > "$OUT/safaridriver.log" 2>&1 &
+sd=$!
+sleep 2
+
 # --- Trust the dev CA for this run --------------------------------------------
 {
   echo "+ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <dev CA>"
@@ -105,6 +147,21 @@ for label in 1759 1801; do
     fi
   fi
 
+  # The same two Swift clients, built with the other SDK.
+  if [ -x "$WORK/urlsession-othersdk" ]; then
+    limit 30 "$WORK/urlsession-othersdk" "$URL" "$dir/urlsession-othersdk.json" 2> "$dir/urlsession-othersdk.err" || {
+      echo "system trust failed; retried with the dev CA as this request's only anchor" > "$dir/urlsession-othersdk.note"
+      limit 30 "$WORK/urlsession-othersdk" "$URL" "$dir/urlsession-othersdk.json" "$CA" 2>> "$dir/urlsession-othersdk.err"; }
+  fi
+  if [ -x "$WORK/nwconn-othersdk" ]; then
+    limit 30 "$WORK/nwconn-othersdk" localhost 10443 /a/check "$dir/nwconn-othersdk.json" 2> "$dir/nwconn-othersdk.err" || {
+      echo "system trust failed; retried with the dev CA as this connection's only anchor" > "$dir/nwconn-othersdk.note"
+      limit 30 "$WORK/nwconn-othersdk" localhost 10443 /a/check "$dir/nwconn-othersdk.json" "$CA" 2>> "$dir/nwconn-othersdk.err"; }
+  fi
+
+  # Safari, trusting the dev CA through the System keychain.
+  limit 90 python3 -I "$CHECK/safari.py" http://127.0.0.1:4444 "$URL" "$dir/safari.json" 2> "$dir/safari.err"
+
   # Control: Go's own TLS, which offers X25519MLKEM768.
   "$WORK/gocontrol.bin" "$URL" "$dir/go-control.json" "$CA" 2> "$dir/go-control.err"
 
@@ -112,5 +169,6 @@ for label in 1759 1801; do
   wait $srv 2>/dev/null
   sleep 1
 done
+kill $sd 2>/dev/null
 
 python3 -I "$CHECK/summarize.py" "$OUT" | tee "$OUT/results.txt"
