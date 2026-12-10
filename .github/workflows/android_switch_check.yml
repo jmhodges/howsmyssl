@@ -54,6 +54,9 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
 
+      - name: Install the emulator's audio library
+        run: sudo apt-get update -q && sudo apt-get install -y -q libpulse0
+
       - name: Measure
         run: bash check/android-switch-check/measure.sh site check/android-switch-check out "${{ matrix.image }}"
 

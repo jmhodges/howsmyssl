@@ -25,6 +25,8 @@ PKG=org.howsmyssl.switchcheck
 SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 AVDM="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
 ADB="$ANDROID_HOME/platform-tools/adb"
+export ANDROID_AVD_HOME="$WORK/avd"
+mkdir -p "$ANDROID_AVD_HOME"
 
 # --- SDK packages ---------------------------------------------------------
 # No license is accepted here: this only works if the runner image's own
@@ -56,8 +58,10 @@ bash "$CHECK/build-apk.sh" "$CHECK" "$CA" "$WORK/apk" "$WORK/switchcheck.apk" > 
 
 # --- Boot the emulator ------------------------------------------------------
 abi=${IMG##*;}
-echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -f > "$OUT/avd-create.txt" 2>&1 \
+echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -f -p "$ANDROID_AVD_HOME/sc.avd" > "$OUT/avd-create.txt" 2>&1 \
   || { cat "$OUT/avd-create.txt"; echo "avd create failed"; exit 1; }
+"$ANDROID_HOME/emulator/emulator" -list-avds >> "$OUT/avd-create.txt" 2>&1
+ls -la "$ANDROID_AVD_HOME" >> "$OUT/avd-create.txt" 2>&1
 "$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader_indirect -memory 4096 -camera-back none -camera-front none \
   > "$OUT/emulator.log" 2>&1 &
