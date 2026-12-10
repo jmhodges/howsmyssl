@@ -150,7 +150,7 @@ def file_version(path):
         return run(["powershell", "-NoProfile", "-Command", "(Get-Item '%s').VersionInfo.ProductVersion" % path])[1].strip()
     if path.endswith("/Safari"):
         return run(["defaults", "read", "/Applications/Safari.app/Contents/Info", "CFBundleShortVersionString"])[1].strip()
-    return run([path, "--version"])[1].strip()
+    return (run([path, "--version"])[1].strip().splitlines() or [""])[0]
 
 
 inv = []
@@ -209,7 +209,10 @@ def caps(b, extra_args):
                 "ms:edgeOptions": {"binary": bins[b], "args": ["--headless=new", "--no-first-run", "--no-default-browser-check"] + extra_args}}
     if b == "firefox":
         return {"browserName": "firefox", "acceptInsecureCerts": True,
-                "moz:firefoxOptions": {"binary": bins[b], "args": ["-headless"]}}
+                # Firefox's JSON viewer page can't fetch(); turning the viewer
+                # off shows the answer as plain text. It touches no TLS setting.
+                "moz:firefoxOptions": {"binary": bins[b], "args": ["-headless"],
+                                       "prefs": {"devtools.jsonview.enabled": False}}}
     return {"browserName": "safari"}
 
 
@@ -265,6 +268,13 @@ def drive(b, d):
             except Exception as e:  # noqa: BLE001
                 res["navigate_error"] = str(e)[:1000]
             ans = wd(base, "POST", "/session/%s/execute/async" % sess, {"script": FETCH, "args": [URL]})["value"]
+            try:
+                json.loads(ans)
+            except ValueError:
+                # Fall back to the text of the page the navigation loaded.
+                res["fetch_error"] = ans[:300]
+                ans = wd(base, "POST", "/session/%s/execute/sync" % sess, {"script": "return document.body ? document.body.innerText : ''", "args": []})["value"]
+                res["answer_from"] = "navigation page text"
             with open(os.path.join(d, b + ".json"), "w", encoding="utf-8") as f:
                 f.write(ans)
             res["user_agent"] = wd(base, "POST", "/session/%s/execute/sync" % sess, {"script": "return navigator.userAgent", "args": []})["value"]

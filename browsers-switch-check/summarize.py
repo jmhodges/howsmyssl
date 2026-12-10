@@ -18,7 +18,7 @@ def load(path):
 
 
 def short(groups):
-    return ",".join(g.split("(")[0] for g in groups)
+    return ",".join(g.split("(")[0] for g in groups if not g.startswith("GREASE"))
 
 
 print(load(os.path.join(out, "machine.txt")).splitlines()[0:4])
@@ -53,14 +53,17 @@ for d, clk in clocks.items():
                 hs = [h for h in json.loads(ph) if not h.get("error")]
                 row["pcap_hellos"] = len(hs)
                 row["pcap_distinct"] = sorted({"groups=%s keyshares=%s versions=%s alpn=%s" % (
-                    short(h["supported_groups"]), ",".join(h["key_shares"]),
-                    ",".join(h["supported_versions"]), ",".join(h["alpn"])) for h in hs})
+                    short(h["supported_groups"]), short(h["key_shares"]),
+                    short(h["supported_versions"]), ",".join(h["alpn"])) for h in hs})
             except ValueError:
                 row["pcap_error"] = ph[:300]
         side = []
         for f in s.get("side_hellos", []):
             h = json.loads(load(os.path.join(out, d, "side", f)) or "{}")
-            side.append("groups=%s keyshares=%s" % (short(h.get("supported_groups", [])), ",".join(h.get("key_shares", []))))
+            side.append("groups=%s keyshares=%s" % (short(h.get("supported_groups", [])), short(h.get("key_shares", []))))
         if side:
+            row["side_hellos"] = len(side)
             row["side_distinct"] = sorted(set(side))
+        row["fetch_error"] = s.get("fetch_error")
+        row["answer_from"] = s.get("answer_from", "fetch")
         print(json.dumps(row))
