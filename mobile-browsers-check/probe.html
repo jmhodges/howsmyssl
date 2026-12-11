@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>switch probe</title></head>
+<body><pre id="o">running</pre>
+<script>
+// Scratch page for the mobile browser switch check, never served by the
+// site. Fetches main's /a/check from the local test server with the
+// browser's own network stack and posts the answer back to the page's own
+// local server. XMLHttpRequest, so Chrome 69 runs it too.
+var m = location.search.match(/tag=([A-Za-z0-9._-]+)/);
+var tag = m ? m[1] : "none";
+function send(obj) {
+  obj.ua = navigator.userAgent;
+  obj.tag = tag;
+  var p = new XMLHttpRequest();
+  p.open("POST", "/result?tag=" + tag, true);
+  p.setRequestHeader("Content-Type", "text/plain");
+  p.send(JSON.stringify(obj));
+  document.getElementById("o").textContent = JSON.stringify(obj, null, 1);
+}
+var x = new XMLHttpRequest();
+x.open("GET", "https://localhost:10443/a/check", true);
+x.timeout = 45000;
+x.onload = function () { send({status: x.status, body: x.responseText}); };
+x.onerror = function () { send({error: "xhr error", status: x.status}); };
+x.ontimeout = function () { send({error: "timeout"}); };
+x.send();
+</script></body></html>

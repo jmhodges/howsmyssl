@@ -1,0 +1,149 @@
+name: Mobile browsers switch check
+# Scratch measurement, not for main: rates the Chrome browser in Google's
+# Android emulator images and Safari in Apple's iOS simulators against main's
+# server, run on the runner itself, just before and just after the
+# 2026-12-14 18:00 UTC switch, and captures each ClientHello on the server's
+# side. Uses no secrets and deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-wc7919
+    paths:
+      - "mobile-browsers-check/**"
+      - ".github/workflows/mobile_browsers_check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Chrome on Android (${{ matrix.image }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - "system-images;android-28;google_apis;x86_64"
+          - "system-images;android-29;google_apis;x86_64"
+          - "system-images;android-30;google_apis;x86_64"
+          - "system-images;android-33;google_apis;x86_64"
+          - "system-images;android-34;google_apis;x86_64"
+          - "system-images;android-35;google_apis;x86_64"
+          - "system-images;android-36;google_apis;x86_64"
+          - "system-images;android-36.1;google_apis;x86_64"
+          - "system-images;android-37.0;google_apis;x86_64"
+          - "system-images;android-37.2;google_apis_ps16k;x86_64"
+          # Play Store images: not debuggable, so no root and maybe no
+          # command-line file; their hellos still show in the capture.
+          - "system-images;android-36;google_apis_playstore;x86_64"
+          - "system-images;android-37.0;google_apis_playstore;x86_64"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install the emulator's audio library
+        run: sudo apt-get update -q && sudo apt-get install -y -q libpulse0
+
+      - name: Measure
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: bash check/mobile-browsers-check/android.sh site check/mobile-browsers-check out "$IMAGE"
+
+      - name: Print every text output file
+        if: always()
+        run: |
+          cd out && find . -type f ! -name '*.pcap' ! -name '*.png' ! -name 'emulator.log.txt' | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
+          echo "===== ./emulator.log.txt (last 40 lines)"
+          tail -40 emulator.log.txt 2>/dev/null
+
+      - name: Name the artifact
+        if: always()
+        id: name
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: echo "n=$(echo "$IMAGE" | tr ';' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Keep captures and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.name.outputs.n }}
+          path: out
+          retention-days: 7
+
+  ios:
+    name: Safari on iOS (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Measure
+        run: bash check/mobile-browsers-check/ios.sh site check/mobile-browsers-check out
+
+      - name: Print every text output file
+        if: always()
+        run: |
+          cd out && find . -type f ! -name '*.pcap' ! -name '*.png' | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
+
+      - name: Keep captures and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ios-${{ matrix.os }}
+          path: out
+          retention-days: 7
