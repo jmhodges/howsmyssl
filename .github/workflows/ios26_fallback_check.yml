@@ -48,6 +48,8 @@ jobs:
           # Then: the iOS version or the Mac? Every iOS 26 runtime macOS 26
           # carries, one app build.
           - { key: "rt26", os: macos-latest, want: "26.2 26.4.1 26.5", download: "", wk_sdks: "26.5" }
+          # The same, all on one iPhone model (the one 26.2 ran on above).
+          - { key: "dev26", os: macos-latest, want: "26.2 26.4.1 26.5", download: "", wk_sdks: "26.5", device: "iPhone 16e" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
@@ -77,6 +79,7 @@ jobs:
           WANT: ${{ matrix.want }}
           DOWNLOAD: ${{ matrix.download }}
           WK_SDKS: ${{ matrix.wk_sdks }}
+          DEVICE_TYPE: ${{ matrix.device }}
           MODES: ${{ inputs.modes || 'none eof reset alert hold stall' }}
         run: bash check/ios26-fallback-check/ios.sh site check out
 

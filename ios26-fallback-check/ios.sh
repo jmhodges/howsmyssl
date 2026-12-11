@@ -119,6 +119,17 @@ fi
 
 python3 -I "$ROOT/ios17-android12-check/pick.py" "$WORK/runtimes.json" "$WORK/devices.json" "$WANT" > "$WORK/picked.txt" 2> "$OUT/pick.txt"
 cat "$WORK/picked.txt" >> "$OUT/pick.txt"
+# DEVICE_TYPE: use a new device of that type on each picked runtime, so
+# runtimes can be compared on the same model.
+if [ -n "${DEVICE_TYPE:-}" ]; then
+  : > "$WORK/picked2.txt"
+  while read -r rt_id rt_ver udid; do
+    nu=$(xcrun simctl create "fb-$rt_ver" "$DEVICE_TYPE" "$rt_id" 2>> "$OUT/pick.txt")
+    echo "created $DEVICE_TYPE $nu for $rt_id" >> "$OUT/pick.txt"
+    [ -n "$nu" ] && echo "$rt_id $rt_ver $nu" >> "$WORK/picked2.txt"
+  done < "$WORK/picked.txt"
+  mv "$WORK/picked2.txt" "$WORK/picked.txt"
+fi
 
 win_start() {
   local clk=$1 dir=$2 name=$3 mode=$4
