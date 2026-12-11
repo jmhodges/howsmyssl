@@ -32,6 +32,7 @@ WANT=${WANT:-26.5}
 DOWNLOAD=${DOWNLOAD:-}
 MODES=${MODES:-none eof reset alert hold stall}
 CLIENTS=${CLIENTS:-safari wkwebview urlsession}
+CLIENTS_SET=${CLIENTS_SET:-}
 TRIES=${TRIES:-"1 2"}
 FAIL=${FAIL:-2}
 
@@ -72,18 +73,48 @@ printf 'module faultproxy\n\ngo 1.24\n' > "$WORK/faultproxy/go.mod"
 (cd "$WORK/faultproxy" && go build -o "$WORK/faultproxy.bin" .) || { echo "faultproxy build failed"; exit 1; }
 
 # --- The iOS clients ----------------------------------------------------------
-xcrun --sdk iphonesimulator swiftc -swift-version 5 -O -target "$ARCH-apple-ios16.0-simulator" \
-  "$HERE/iosclient.swift" -o "$WORK/iosclient" > "$OUT/build-iosclient.txt" 2>&1 \
-  && codesign -f -s - "$WORK/iosclient" >> "$OUT/build-iosclient.txt" 2>&1
-APP="$WORK/WKCheck.app"
-mkdir -p "$APP"
-cp "$ROOT/ios-switch-check/Info.plist" "$APP/Info.plist"
-WK=0
-if xcrun --sdk iphonesimulator swiftc -swift-version 5 -O -parse-as-library \
-    -target "$ARCH-apple-ios16.0-simulator" "$HERE/wkcheck.swift" -o "$APP/WKCheck" \
-    > "$OUT/build-wkcheck.txt" 2>&1; then
-  codesign -f -s - "$APP" >> "$OUT/build-wkcheck.txt" 2>&1
-  WK=1
+# build_clients <suffix> <developer dir>: the URLSession client and the web
+# view app, built with that Xcode's iOS SDK. An app's linked SDK can change
+# how Apple's frameworks behave, so WK_SDKS asks for one build per SDK.
+build_clients() {
+  local sfx=$1 dev=$2
+  local app="$WORK/WKCheck$sfx.app"
+  mkdir -p "$app"
+  cp "$ROOT/ios-switch-check/Info.plist" "$app/Info.plist"
+  {
+    echo "+ $dev"
+    DEVELOPER_DIR="$dev" xcrun --sdk iphonesimulator --show-sdk-version
+    DEVELOPER_DIR="$dev" xcrun --sdk iphonesimulator swiftc -swift-version 5 -O -target "$ARCH-apple-ios16.0-simulator" \
+      "$HERE/iosclient.swift" -o "$WORK/iosclient$sfx" && codesign -f -s - "$WORK/iosclient$sfx"
+    echo "iosclient$sfx exit $?"
+    DEVELOPER_DIR="$dev" xcrun --sdk iphonesimulator swiftc -swift-version 5 -O -parse-as-library \
+      -target "$ARCH-apple-ios16.0-simulator" "$HERE/wkcheck.swift" -o "$app/WKCheck" && codesign -f -s - "$app"
+    echo "WKCheck$sfx exit $?"
+    echo "linked SDK, as the binaries record it:"
+    otool -l "$WORK/iosclient$sfx" | grep -A4 LC_BUILD_VERSION | grep -E 'minos|sdk'
+    otool -l "$app/WKCheck" | grep -A4 LC_BUILD_VERSION | grep -E 'minos|sdk'
+  } >> "$OUT/build-clients.txt" 2>&1
+}
+WK=1
+WK_SDKS=${WK_SDKS:-}
+if [ -z "$WK_SDKS" ]; then
+  build_clients "" "$(xcode-select -p)"
+else
+  DEFAULT_CLIENTS="safari"
+  for v in $WK_SDKS; do
+    dev=""
+    for x in $(ls -d /Applications/Xcode_*.app | sort -V); do
+      [ -L "$x" ] && continue
+      if [ "$(DEVELOPER_DIR="$x/Contents/Developer" xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null)" = "$v" ]; then
+        dev="$x/Contents/Developer"
+        break
+      fi
+    done
+    if [ -z "$dev" ]; then echo "no Xcode with iOS SDK $v" >> "$OUT/build-clients.txt"; continue; fi
+    build_clients "@sdk$v" "$dev"
+    DEFAULT_CLIENTS="$DEFAULT_CLIENTS wkwebview@sdk$v urlsession@sdk$v"
+  done
+  CLIENTS=${CLIENTS_SET:-$DEFAULT_CLIENTS}
 fi
 
 python3 -I "$ROOT/ios17-android12-check/pick.py" "$WORK/runtimes.json" "$WORK/devices.json" "$WANT" > "$WORK/picked.txt" 2> "$OUT/pick.txt"
@@ -114,13 +145,16 @@ win_stop() {
 run_client() {
   local c=$1 udid=$2 dir=$3 name=$4
   local t0=$(date +%s)
+  local sfx=""
+  case $c in *@*) sfx="@${c#*@}" ;; esac
   case $c in
-    urlsession)
-      limit 80 xcrun simctl spawn "$udid" "$WORK/iosclient" urlsession "$URL" > "$dir/$name.out" 2> "$dir/$name.err"
+    urlsession*)
+      limit 80 xcrun simctl spawn "$udid" "$WORK/iosclient$sfx" urlsession "$URL" > "$dir/$name.out" 2> "$dir/$name.err"
       echo "exit $?" >> "$dir/$name.err"
       ;;
-    wkwebview)
-      [ "$WK" = 1 ] || return
+    wkwebview*)
+      limit 120 xcrun simctl install "$udid" "$WORK/WKCheck$sfx.app" > "$dir/$name.install" 2>&1
+      echo "install WKCheck$sfx exit $?" >> "$dir/$name.install"
       SIMCTL_CHILD_CHECK_URL="$URL" limit 60 xcrun simctl launch --terminate-running-process \
         --stdout="$dir/$name.out" --stderr="$dir/$name.err" \
         "$udid" org.howsmyssl.switchcheck.wk > "$dir/$name.launch" 2>&1
@@ -162,10 +196,6 @@ while read -r rt_id rt_ver udid <&3; do
     done
     echo "+ Safari's app info"
     xcrun simctl appinfo "$udid" $SAFARI
-    if [ "$WK" = 1 ]; then
-      limit 120 xcrun simctl install "$udid" "$APP"
-      echo "WKCheck install exit $?"
-    fi
   } > "$rdir/setup.txt" 2>&1
 
   for try in $TRIES; do

@@ -22,7 +22,7 @@ on:
         description: "how many first connections to spoil in each window"
         default: "2"
       runtimes:
-        description: "which matrix runtimes to run, space-separated"
+        description: "which matrix entries (key) to run, space-separated"
         default: "26.5 26.0.1 17.5"
 
 permissions:
@@ -30,16 +30,21 @@ permissions:
 
 jobs:
   ios:
-    name: iOS ${{ matrix.want }} (${{ matrix.os }})
+    name: iOS ${{ matrix.key }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           # macOS 26 carries iOS 26.5; macOS 15 carries 26.0.1. iOS 17.5 is
           # fetched in the job, on macOS 26, where its retry was seen.
-          - { os: macos-latest, want: "26.5", download: "" }
-          - { os: macos-15, want: "26.0.1", download: "" }
-          - { os: macos-latest, want: "17.5", download: "17.5" }
+          - { key: "26.5", os: macos-latest, want: "26.5", download: "", wk_sdks: "" }
+          - { key: "26.0.1", os: macos-15, want: "26.0.1", download: "", wk_sdks: "" }
+          - { key: "17.5", os: macos-latest, want: "17.5", download: "17.5", wk_sdks: "" }
+          # Does the web view's retry follow the SDK the app was built with,
+          # or the iOS version it runs on? The same app built with several
+          # SDKs, on two runtimes per machine. Run by hand only.
+          - { key: "sdk15", os: macos-15, want: "26.0.1 26.2", download: "", wk_sdks: "18.5 26.0 26.2" }
+          - { key: "sdk26", os: macos-latest, want: "26.5", download: "", wk_sdks: "26.0 26.5" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
@@ -63,16 +68,17 @@ jobs:
           cache: false
 
       - name: Measure
-        if: ${{ github.event_name != 'workflow_dispatch' || contains(format(' {0} ', inputs.runtimes), format(' {0} ', matrix.want)) }}
+        if: ${{ (github.event_name != 'workflow_dispatch' && matrix.wk_sdks == '') || contains(format(' {0} ', inputs.runtimes), format(' {0} ', matrix.key)) }}
         env:
           FAIL: ${{ inputs.fail || '2' }}
           WANT: ${{ matrix.want }}
           DOWNLOAD: ${{ matrix.download }}
+          WK_SDKS: ${{ matrix.wk_sdks }}
           MODES: ${{ inputs.modes || 'none eof reset alert hold stall' }}
         run: bash check/ios26-fallback-check/ios.sh site check out
 
       - name: Print every text output file
-        if: always()
+        if: ${{ always() && hashFiles('out/**') != '' }}
         run: |
           cd out && find . -type f | sort | while read -r f; do
             echo "===== $f"
