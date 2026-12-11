@@ -1,0 +1,297 @@
+// faultproxy sits in front of the check's server and spoils the first TLS
+// connections of a window on purpose, so a client's recovery path (a TLS
+// fallback retry) can be seen. It logs every connection's ClientHello, raw,
+// with what it did to it.
+//
+//	faultproxy <listen addr> <backend addr> <mode> <fail count> <log file>
+//
+// Modes, applied to the first <fail count> connections whose ClientHello
+// carries no TLS_FALLBACK_SCSV (0x5600); every other connection is passed
+// through to the backend untouched:
+//
+//	none   spoil nothing
+//	eof    read the ClientHello, then close the connection (FIN)
+//	reset  read the ClientHello, then reset the connection (RST)
+//	alert  read the ClientHello, send a fatal handshake_failure alert, close
+//	hold   read the ClientHello, then say nothing and keep the connection
+//	       open until the client gives up (or 150 s)
+//	stall  pass the ClientHello to the backend, send the client only the
+//	       backend's first record (the ServerHello), then say nothing more
+//	       until the client gives up (or 150 s)
+//
+// Scratch tool for the iOS 26 fallback check, never for main.
+package main
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	logMu   sync.Mutex
+	logFile *os.File
+	spoiled atomic.Int64
+	seq     atomic.Int64
+)
+
+func logf(m map[string]any) {
+	m["time"] = time.Now().UTC().Format(time.RFC3339Nano)
+	b, _ := json.Marshal(m)
+	logMu.Lock()
+	defer logMu.Unlock()
+	logFile.Write(append(b, '\n'))
+}
+
+// readHello reads whole TLS records until it holds one whole handshake
+// message, and returns the bytes read (to pass on) and the message.
+func readHello(c net.Conn) ([]byte, []byte, error) {
+	var all, hs []byte
+	for {
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return all, nil, err
+		}
+		if hdr[0] != 22 {
+			return append(all, hdr...), nil, fmt.Errorf("record type %d", hdr[0])
+		}
+		n := int(binary.BigEndian.Uint16(hdr[3:]))
+		body := make([]byte, n)
+		if _, err := io.ReadFull(c, body); err != nil {
+			return append(all, hdr...), nil, err
+		}
+		all = append(all, hdr...)
+		all = append(all, body...)
+		hs = append(hs, body...)
+		if len(hs) >= 4 {
+			l := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+			if len(hs) >= 4+l {
+				return all, hs[:4+l], nil
+			}
+		}
+		if len(all) > 1<<16 {
+			return all, nil, errors.New("hello too long")
+		}
+	}
+}
+
+type info struct {
+	suites   []uint16
+	versions []uint16
+	legacy   uint16
+}
+
+func parse(hs []byte) (info, error) {
+	var in info
+	if len(hs) < 4 || hs[0] != 1 {
+		return in, errors.New("not a ClientHello")
+	}
+	b := hs[4:]
+	if len(b) < 35 {
+		return in, errors.New("short")
+	}
+	in.legacy = binary.BigEndian.Uint16(b)
+	b = b[34:]
+	sl := int(b[0])
+	if len(b) < 1+sl+2 {
+		return in, errors.New("short session id")
+	}
+	b = b[1+sl:]
+	cl := int(binary.BigEndian.Uint16(b))
+	if len(b) < 2+cl {
+		return in, errors.New("short suites")
+	}
+	for i := 0; i+1 < cl; i += 2 {
+		in.suites = append(in.suites, binary.BigEndian.Uint16(b[2+i:]))
+	}
+	b = b[2+cl:]
+	if len(b) < 1 || len(b) < 1+int(b[0]) {
+		return in, errors.New("short compression")
+	}
+	b = b[1+int(b[0]):]
+	if len(b) < 2 {
+		return in, nil
+	}
+	el := int(binary.BigEndian.Uint16(b))
+	b = b[2:]
+	if len(b) < el {
+		return in, errors.New("short extensions")
+	}
+	b = b[:el]
+	for len(b) >= 4 {
+		t := binary.BigEndian.Uint16(b)
+		l := int(binary.BigEndian.Uint16(b[2:]))
+		if len(b) < 4+l {
+			return in, errors.New("short extension")
+		}
+		d := b[4 : 4+l]
+		if t == 43 && len(d) >= 1 {
+			for i := 1; i+1 < len(d) && i < 1+int(d[0]); i += 2 {
+				in.versions = append(in.versions, binary.BigEndian.Uint16(d[i:]))
+			}
+		}
+		b = b[4+l:]
+	}
+	return in, nil
+}
+
+func hexes(v []uint16) []string {
+	var s []string
+	for _, x := range v {
+		s = append(s, fmt.Sprintf("0x%04x", x))
+	}
+	return s
+}
+
+// waitClient reads from the client until it closes or the limit passes,
+// and returns how long that took and how many bytes it sent meanwhile.
+func waitClient(c net.Conn, limit time.Duration) (time.Duration, int, string) {
+	start := time.Now()
+	c.SetReadDeadline(start.Add(limit))
+	n, err := io.Copy(io.Discard, c)
+	how := "client closed"
+	if err != nil {
+		how = "ended: " + err.Error()
+	}
+	return time.Since(start), int(n), how
+}
+
+func handle(c net.Conn, backend, mode string, failN int64) {
+	defer c.Close()
+	id := seq.Add(1)
+	start := time.Now()
+	c.SetReadDeadline(start.Add(20 * time.Second))
+	raw, hs, err := readHello(c)
+	c.SetReadDeadline(time.Time{})
+	rec := map[string]any{"conn": id, "client": c.RemoteAddr().String(), "mode": mode}
+	if hs == nil {
+		rec["action"] = "no hello"
+		rec["error"] = fmt.Sprint(err)
+		rec["raw_hex"] = hex.EncodeToString(raw)
+		logf(rec)
+		return
+	}
+	in, perr := parse(hs)
+	scsv := false
+	for _, s := range in.suites {
+		if s == 0x5600 {
+			scsv = true
+		}
+	}
+	rec["client_hello_hex"] = hex.EncodeToString(hs)
+	rec["fallback_scsv"] = scsv
+	rec["legacy_version"] = fmt.Sprintf("0x%04x", in.legacy)
+	rec["supported_versions"] = hexes(in.versions)
+	rec["cipher_suites"] = hexes(in.suites)
+	if perr != nil {
+		rec["parse_error"] = perr.Error()
+	}
+	action := "pass"
+	if mode != "none" && !scsv {
+		if spoiled.Add(1) <= failN {
+			action = mode
+		}
+	}
+	rec["action"] = action
+
+	switch action {
+	case "eof":
+		logf(rec)
+		return
+	case "reset":
+		if tc, ok := c.(*net.TCPConn); ok {
+			tc.SetLinger(0)
+		}
+		logf(rec)
+		return
+	case "alert":
+		// A fatal handshake_failure alert in a TLS 1.2 record, as a server
+		// that refuses the hello sends it.
+		c.Write([]byte{21, 3, 3, 0, 2, 2, 40})
+		logf(rec)
+		time.Sleep(200 * time.Millisecond)
+		return
+	case "hold":
+		logf(rec)
+		d, n, how := waitClient(c, 150*time.Second)
+		logf(map[string]any{"conn": id, "event": "hold over", "after_s": d.Seconds(), "client_bytes_after_hello": n, "how": how})
+		return
+	}
+
+	b, err := net.DialTimeout("tcp", backend, 5*time.Second)
+	if err != nil {
+		rec["error"] = "backend: " + err.Error()
+		logf(rec)
+		return
+	}
+	defer b.Close()
+	rec["backend_local"] = b.LocalAddr().String()
+	logf(rec)
+	if _, err := b.Write(raw); err != nil {
+		return
+	}
+	if action == "stall" {
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(b, hdr); err != nil {
+			logf(map[string]any{"conn": id, "event": "stall: backend sent nothing", "error": err.Error()})
+			return
+		}
+		body := make([]byte, int(binary.BigEndian.Uint16(hdr[3:])))
+		if _, err := io.ReadFull(b, body); err != nil {
+			return
+		}
+		c.Write(append(hdr, body...))
+		d, n, how := waitClient(c, 150*time.Second)
+		logf(map[string]any{"conn": id, "event": "stall over", "first_record_type": hdr[0], "after_s": d.Seconds(), "client_bytes_after_hello": n, "how": how})
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() { io.Copy(b, c); b.(*net.TCPConn).CloseWrite(); done <- struct{}{} }()
+	go func() { io.Copy(c, b); c.(*net.TCPConn).CloseWrite(); done <- struct{}{} }()
+	<-done
+	<-done
+	logf(map[string]any{"conn": id, "event": "passed connection over", "after_s": time.Since(start).Seconds()})
+}
+
+func main() {
+	if len(os.Args) != 6 {
+		fmt.Fprintln(os.Stderr, "usage: faultproxy <listen> <backend> <mode> <fail count> <log file>")
+		os.Exit(2)
+	}
+	listen, backend, mode := os.Args[1], os.Args[2], os.Args[3]
+	failN, err := strconv.ParseInt(os.Args[4], 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	switch mode {
+	case "none", "eof", "reset", "alert", "hold", "stall":
+	default:
+		fmt.Fprintln(os.Stderr, "unknown mode", mode)
+		os.Exit(2)
+	}
+	logFile, err = os.OpenFile(os.Args[5], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		panic(err)
+	}
+	logf(map[string]any{"event": "listening", "listen": listen, "backend": backend, "mode": mode, "fail_count": failN})
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			continue
+		}
+		go handle(c, backend, mode, failN)
+	}
+}

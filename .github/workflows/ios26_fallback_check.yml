@@ -1,0 +1,73 @@
+name: iOS 26 fallback retry check
+# Scratch measurement, not for main: does iOS 26's WebKit (Safari, a
+# WKWebView) or URLSession send a TLS fallback retry (a ClientHello with
+# TLS_FALLBACK_SCSV) after a failed first connection, as iOS 17.5's WebKit
+# was once seen to? A proxy in front of main's server, run on the runner
+# itself, spoils the first connections on purpose in several ways; iOS 17.5
+# runs the same as a control. Saves every server answer and every raw
+# ClientHello to the job log. Uses no secrets and deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-wc7919
+    paths:
+      - "ios26-fallback-check/**"
+      - ".github/workflows/ios26_fallback_check.yml"
+  workflow_dispatch:
+    inputs:
+      modes:
+        description: "spoiling modes, space-separated"
+        default: "none eof reset alert hold stall"
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: iOS ${{ matrix.want }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS 26 carries iOS 26.5; macOS 15 carries 26.0.1. iOS 17.5 is
+          # fetched in the job, on macOS 26, where its retry was seen.
+          - { os: macos-latest, want: "26.5", download: "" }
+          - { os: macos-15, want: "26.0.1", download: "" }
+          - { os: macos-latest, want: "17.5", download: "17.5" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Measure
+        env:
+          WANT: ${{ matrix.want }}
+          DOWNLOAD: ${{ matrix.download }}
+          MODES: ${{ inputs.modes || 'none eof reset alert hold stall' }}
+        run: bash check/ios26-fallback-check/ios.sh site check out
+
+      - name: Print every text output file
+        if: always()
+        run: |
+          cd out && find . -type f | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
