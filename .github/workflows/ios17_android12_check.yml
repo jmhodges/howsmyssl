@@ -1,0 +1,223 @@
+name: iOS 17 and Android 12 switch check
+# Scratch measurement, not for main: rates iOS 17's own TLS clients and Safari
+# in Apple's iOS 17 simulator, and Android 12's own TLS clients, WebView and
+# (where shipped) Chrome in Google's Android 12 emulator images, against
+# main's server, run on the runner itself, just before and just after the
+# 2026-12-14 18:00 UTC switch. Saves every server answer and every raw
+# ClientHello to the job log. Uses no secrets, accepts no license, and
+# deploys nothing.
+on:
+  push:
+    branches:
+      - claude/project-thread-wc7919
+    paths:
+      - "ios17-android12-check/**"
+      - ".github/workflows/ios17_android12_check.yml"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "android, ios, or empty for both"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  android-images:
+    # Which Android 12 images this runner can install with the licenses its
+    # image already holds. Input is empty, so nothing is accepted.
+    name: Android 12 images and licenses
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only != 'ios' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: List the licenses the runner image holds, and try each image
+        run: |
+          echo "license files: $(ls "$ANDROID_HOME/licenses" 2>&1 | tr '\n' ' ')"
+          for img in \
+            "system-images;android-31;google_apis;x86_64" \
+            "system-images;android-32;google_apis;x86_64" \
+            "system-images;android-31;google_apis_playstore;x86_64" \
+            "system-images;android-32;google_apis_playstore;x86_64" \
+            "system-images;android-32;google_atd;x86_64"; do
+            echo "===== $img"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$img" < /dev/null 2>&1 \
+              | grep -vE '^\[=*\s*\] [0-9]+%' | grep -iE 'licen|accept|install|error|warning|done|fail' | head -12
+            echo "exit ${PIPESTATUS[0]}"
+            d="$ANDROID_HOME/$(echo "$img" | tr ';' '/')"
+            if [ -f "$d/source.properties" ]; then echo "INSTALLED"; cat "$d/source.properties"; rm -rf "$d"; else echo "NOT INSTALLED"; fi
+          done
+
+  build-apk:
+    name: Build the test app
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only != 'ios' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out main (for the development CA)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Install the SDK build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;36.0.0" "platforms;android-36" < /dev/null | tail -3
+
+      - name: Build
+        run: |
+          bash check/android-switch-check/build-apk.sh check/android-switch-check site/config/development_ca_cert.pem "$RUNNER_TEMP/apk" "$RUNNER_TEMP/switchcheck.apk"
+          sha256sum "$RUNNER_TEMP/switchcheck.apk" "$RUNNER_TEMP/probe.jar"
+
+      - name: Keep the app for the emulator jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: switchcheck-apk
+          path: |
+            ${{ runner.temp }}/switchcheck.apk
+            ${{ runner.temp }}/probe.jar
+          retention-days: 3
+
+  android:
+    name: Android (${{ matrix.image }})
+    needs: build-apk
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          # Google's Android 12 and 12L images that need only the SDK
+          # license. The Google APIs and Play Store images of 31 and 32 ask
+          # for the preview or ARM translation license, which this check
+          # does not accept (see the android-images job).
+          - "system-images;android-31;default;x86_64"
+          - "system-images;android-32;default;x86_64"
+          - "system-images;android-31;google_atd;x86_64"
+          - "system-images;android-31;aosp_atd;x86_64"
+          - "system-images;android-32;aosp_atd;x86_64"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install the emulator's audio library
+        run: sudo apt-get update -q && sudo apt-get install -y -q libpulse0
+
+      - name: Fetch the test app built above
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[] | select(.name=="switchcheck-apk") | .archive_download_url')
+          gh api "$url" > "$RUNNER_TEMP/apk.zip"
+          unzip -o "$RUNNER_TEMP/apk.zip" -d "$RUNNER_TEMP/apkdl"
+          sha256sum "$RUNNER_TEMP/apkdl/switchcheck.apk" "$RUNNER_TEMP/apkdl/probe.jar"
+
+      - name: Measure
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: bash check/ios17-android12-check/android.sh site check out "$IMAGE" "$RUNNER_TEMP/apkdl/switchcheck.apk"
+
+      - name: Print every text output file
+        if: always()
+        run: |
+          cd out && find . -type f ! -name '*.pcap' ! -name 'emulator.log.txt' | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
+          echo "===== ./emulator.log.txt (last 40 lines)"
+          tail -40 emulator.log.txt 2>/dev/null
+
+  ios:
+    name: iOS (${{ matrix.os }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only != 'android' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 is the oldest macOS image GitHub offers; macos-latest is
+        # macOS 26. Neither carries an iOS 17 runtime, so each fetches 17.5,
+        # the newest iOS 17 simulator runtime, with its own Xcode.
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out main's server code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          path: site
+          persist-credentials: false
+
+      - name: Check out the measurement scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: site/go.mod
+          cache: false
+
+      - name: Measure
+        env:
+          WANT: "16 17 26.3"
+          DOWNLOAD: "17.5"
+        run: bash check/ios17-android12-check/ios.sh site check out
+
+      - name: Print every text output file
+        if: always()
+        run: |
+          cd out && find . -type f ! -name '*.pcap' | sort | while read -r f; do
+            echo "===== $f"
+            cat "$f"
+            echo
+          done
+
+  macos-14:
+    # GitHub's changelog says the macOS 14 image (Xcode 15, iOS 17 runtimes)
+    # was retired on 2 November 2026. This only asks whether it still runs.
+    name: Is macOS 14 still offered
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only != 'android' }}
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - name: What is here
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun simctl list runtimes
