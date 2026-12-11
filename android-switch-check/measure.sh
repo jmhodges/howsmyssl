@@ -169,16 +169,17 @@ for label in 1759 1801; do
 
   # Headless: the platform's Conscrypt from app_process, no app needed.
   for _ in 1 2 3; do
-    "$ADB" shell "CLASSPATH=/data/local/tmp/probe.jar app_process /system/bin org.howsmyssl.switchcheck.Probe $URL /data/local/tmp/devca.pem" \
-      > "$dir/headless.json" 2> "$dir/headless.meta.txt"
+    timeout 90 "$ADB" shell "CLASSPATH=/data/local/tmp/probe.jar app_process /system/bin org.howsmyssl.switchcheck.Probe $URL /data/local/tmp/devca.pem" \
+      > "$dir/headless.json" 2> "$dir/headless.meta.txt" < /dev/null
+    echo "exit $?" >> "$dir/headless.meta.txt"
     grep -q '"rating"' "$dir/headless.json" && break
     sleep 15
   done
 
-  "$ADB" shell am force-stop $PKG
-  "$ADB" shell run-as $PKG sh -c "'rm -f files/$label-*'" > /dev/null 2>&1
+  timeout 30 "$ADB" shell am force-stop $PKG < /dev/null
+  timeout 30 "$ADB" shell run-as $PKG sh -c "'rm -f files/$label-*'" > /dev/null 2>&1
   for _ in 1 2 3; do
-    "$ADB" shell am start -W -n $PKG/.MainActivity --es tag $label >> "$dir/am-start.txt" 2>&1
+    timeout 90 "$ADB" shell am start -W -n $PKG/.MainActivity --es tag $label >> "$dir/am-start.txt" 2>&1
     grep -q "^Error" "$dir/am-start.txt" || break
     sleep 15
   done

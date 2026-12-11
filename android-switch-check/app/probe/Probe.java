@@ -20,7 +20,23 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
 public class Probe {
-  public static void main(String[] args) throws Exception {
+  public static void main(String[] args) {
+    // Exit on our own: on the Android 16 image the VM outlived main (the
+    // kept-alive connection and its threads), so app_process, and the adb
+    // shell around it, never returned and the job hit its timeout.
+    int code = 0;
+    try {
+      run(args);
+    } catch (Throwable t) {
+      t.printStackTrace();
+      code = 1;
+    }
+    System.out.flush();
+    System.err.flush();
+    System.exit(code);
+  }
+
+  private static void run(String[] args) throws Exception {
     InputStream in = new FileInputStream(args[1]);
     X509Certificate ca = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(in);
     in.close();
@@ -46,6 +62,8 @@ public class Probe {
     while ((n = body.read(buf)) > 0) {
       b.write(buf, 0, n);
     }
+    body.close();
+    c.disconnect();
     System.out.print(b.toString("UTF-8"));
   }
 }
