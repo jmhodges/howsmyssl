@@ -45,6 +45,9 @@ jobs:
           # SDKs, on two runtimes per machine. Run by hand only.
           - { key: "sdk15", os: macos-15, want: "26.0.1 26.2", download: "", wk_sdks: "18.5 26.0 26.2" }
           - { key: "sdk26", os: macos-latest, want: "26.5", download: "", wk_sdks: "26.0 26.5" }
+          # Then: the iOS version or the Mac? Every iOS 26 runtime macOS 26
+          # carries, one app build.
+          - { key: "rt26", os: macos-latest, want: "26.2 26.4.1 26.5", download: "", wk_sdks: "26.5" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
