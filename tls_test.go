@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"expvar"
 	"io"
@@ -322,6 +323,66 @@ func TestSweet32FallbackSCSV(t *testing.T) {
 			}
 			if !cmp.Equal(tc.expected, ci.InsecureCipherSuites) {
 				t.Errorf("insecure cipher suites found: want %s, got %s", tc.expected, ci.InsecureCipherSuites)
+			}
+		})
+	}
+}
+
+// TestSweet32FallbackSCSVSavedRetries rates ClientHellos that real iOS
+// clients sent when they retried a failed first connection: each lists its
+// 3DES suites last, then TLS_FALLBACK_SCSV. The hellos were captured on
+// GitHub's macOS runners against this server, byte for byte, and are parsed
+// here with the server's own parser:
+//
+//   - testdata/hellos/ios17.5-safari-fallback-retry.hex: Safari on an iOS
+//     17.5 simulator, after its first connection stalled. It offers no
+//     post-quantum group, so it rates Bad from the December cutover anyway.
+//   - testdata/hellos/ios26.5-urlsession-fallback-retry.hex: URLSession on
+//     an iOS 26.5 simulator, after its first connection was closed.
+//
+// Both negotiated TLS 1.3. Neither hello should be flagged for 3DES.
+func TestSweet32FallbackSCSVSavedRetries(t *testing.T) {
+	tests := []struct {
+		file         string
+		beforeRating rating
+		atRating     rating
+	}{
+		{"ios17.5-safari-fallback-retry.hex", improvable, bad},
+		{"ios26.5-urlsession-fallback-retry.hex", okay, okay},
+	}
+	for _, tc := range tests {
+		t.Run(tc.file, func(t *testing.T) {
+			b, err := os.ReadFile("testdata/hellos/" + tc.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := tls.ConnFromClientHelloForTesting(raw, tls.VersionTLS13)
+			if err != nil {
+				t.Fatal(err)
+			}
+			suites := c.ConnectionState().ClientCipherSuites
+			if len(suites) < 2 || suites[len(suites)-1] != 0x5600 || suites[len(suites)-2] != 0x000A {
+				t.Fatalf("saved hello doesn't end its suites with TLS_RSA_WITH_3DES_EDE_CBC_SHA then TLS_FALLBACK_SCSV: %#04x", suites)
+			}
+			for _, at := range []struct {
+				name string
+				now  time.Time
+				want rating
+			}{
+				{"justBeforeDecemberCutover", justBeforeDecemberCutover, tc.beforeRating},
+				{"atDecemberCutover", atDecemberCutover, tc.atRating},
+			} {
+				ci := pullClientInfo(c, at.now)
+				if len(ci.InsecureCipherSuites) != 0 {
+					t.Errorf("%s: insecure cipher suites: want none, got %v", at.name, ci.InsecureCipherSuites)
+				}
+				if ci.Rating != at.want {
+					t.Errorf("%s: rating: want %s, got %s", at.name, at.want, ci.Rating)
+				}
 			}
 		})
 	}
