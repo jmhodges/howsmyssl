@@ -18,6 +18,12 @@ on:
       modes:
         description: "spoiling modes, space-separated"
         default: "none eof reset alert hold stall"
+      fail:
+        description: "how many first connections to spoil in each window"
+        default: "2"
+      runtimes:
+        description: "which matrix runtimes to run, space-separated"
+        default: "26.5 26.0.1 17.5"
 
 permissions:
   contents: read
@@ -57,7 +63,9 @@ jobs:
           cache: false
 
       - name: Measure
+        if: ${{ github.event_name != 'workflow_dispatch' || contains(format(' {0} ', inputs.runtimes), format(' {0} ', matrix.want)) }}
         env:
+          FAIL: ${{ inputs.fail || '2' }}
           WANT: ${{ matrix.want }}
           DOWNLOAD: ${{ matrix.download }}
           MODES: ${{ inputs.modes || 'none eof reset alert hold stall' }}
