@@ -48,6 +48,11 @@ for t in gocontrol:../macos-switch-check/gocontrol/main.go.txt hellocap:hellocap
 done
 
 python3 -I "$CHECK/../ios-switch-check/pick.py" "$WORK/runtimes.json" "$WORK/devices.json" > "$WORK/picked.txt" 2> "$OUT/pick.txt"
+if [ -n "${RUNTIMES:-}" ]; then
+  # Only the versions asked for, for a rerun of one runtime.
+  awk -v want=" $RUNTIMES " 'index(want, " " $2 " ")' "$WORK/picked.txt" > "$WORK/picked.only"
+  mv "$WORK/picked.only" "$WORK/picked.txt"
+fi
 cat "$WORK/picked.txt" >> "$OUT/pick.txt"
 
 python3 -I "$CHECK/resultsrv.py" "$CHECK/probe.html" "$OUT/results" 2> "$OUT/resultsrv.err" &
@@ -89,9 +94,15 @@ while read -r rt_id rt_ver udid <&3; do
   limit 900 xcrun simctl bootstatus "$udid" -b > "$rdir/boot.txt" 2>&1
   echo "boot exit $? at $(date -u +%T)" >> "$rdir/device.txt"
   {
-    echo "+ simctl keychain add-root-cert <dev CA>"
-    limit 60 xcrun simctl keychain "$udid" add-root-cert "$CA"
-    echo "exit $?"
+    # On 11 December this timed out once on iOS 18.6; try three times.
+    for t in 1 2 3; do
+      echo "+ simctl keychain add-root-cert <dev CA> (try $t)"
+      limit 120 xcrun simctl keychain "$udid" add-root-cert "$CA"
+      rc=$?
+      echo "exit $rc"
+      [ $rc -eq 0 ] && break
+      sleep 10
+    done
     echo "+ Safari's app info"
     xcrun simctl appinfo "$udid" $SAFARI
   } > "$rdir/setup.txt" 2>&1

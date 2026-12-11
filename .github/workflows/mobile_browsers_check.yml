@@ -12,6 +12,16 @@ on:
       - "mobile-browsers-check/**"
       - ".github/workflows/mobile_browsers_check.yml"
   workflow_dispatch:
+    inputs:
+      only:
+        description: "android, ios, or empty for both"
+        default: ""
+      ios_os:
+        description: 'JSON list of macOS runners for the iOS job'
+        default: '["macos-latest", "macos-15"]'
+      runtimes:
+        description: "space-separated iOS versions to measure; empty for all"
+        default: ""
 
 permissions:
   contents: read
@@ -19,6 +29,7 @@ permissions:
 jobs:
   android:
     name: Chrome on Android (${{ matrix.image }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'android' }}
     strategy:
       fail-fast: false
       matrix:
@@ -102,10 +113,11 @@ jobs:
 
   ios:
     name: Safari on iOS (${{ matrix.os }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'ios' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.ios_os || '["macos-latest", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -129,6 +141,8 @@ jobs:
           cache: false
 
       - name: Measure
+        env:
+          RUNTIMES: ${{ inputs.runtimes }}
         run: bash check/mobile-browsers-check/ios.sh site check/mobile-browsers-check out
 
       - name: Print every text output file
