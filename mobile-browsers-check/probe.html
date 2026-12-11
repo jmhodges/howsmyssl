@@ -16,6 +16,10 @@ function send(obj) {
   p.setRequestHeader("Content-Type", "text/plain");
   p.send(JSON.stringify(obj));
   document.getElementById("o").textContent = JSON.stringify(obj, null, 1);
+  // And once more by navigation, in case the posted copy never arrives.
+  setTimeout(function () {
+    location.replace("/result-get?tag=" + tag + "&d=" + encodeURIComponent(JSON.stringify(obj)));
+  }, 2000);
 }
 var x = new XMLHttpRequest();
 x.open("GET", "https://localhost:10443/a/check", true);

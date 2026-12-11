@@ -40,9 +40,8 @@ tail -5 "$OUT/sdk-install.txt"
 "$ANDROID_HOME/emulator/emulator" -version > "$OUT/emulator-version.txt" 2>&1
 
 # --- Server from main with the local clock seam, and the helpers -------------
-cp "$CHECK/../windows-switch-check/zz_clock_env.go.txt" "$SITE/zz_clock_env.go"
-(cd "$SITE" && go build -mod=vendor -o "$WORK/howsmyssl" .) || { echo "server build failed"; exit 1; }
-rm "$SITE/zz_clock_env.go"
+bash "$CHECK/build-server.sh" "$SITE" "$CHECK" "$WORK/howsmyssl" > "$OUT/server-build.txt" 2>&1 \
+  || { cat "$OUT/server-build.txt"; echo "server build failed"; exit 1; }
 go version > "$OUT/go-version.txt" 2>&1
 for t in gocontrol:../android-switch-check/gocontrol/main.go.txt hellocap:hellocap/main.go.txt; do
   n=${t%%:*}; src=${t#*:}
@@ -59,14 +58,21 @@ echo no | "$AVDM" create avd -n sc -k "$IMG" --abi "$abi" -d pixel_6 -f -p "$AND
 cfg="$ANDROID_AVD_HOME/sc.avd/config.ini"
 sed -i -E '/^(disk\.dataPartition\.size|hw\.ramSize|vm\.heapSize)=/d' "$cfg"
 printf 'disk.dataPartition.size=8G\nhw.ramSize=4096M\nvm.heapSize=576M\n' >> "$cfg"
+# On 10 December the Android 16 QPR2 and 17 images lost their display
+# service under swiftshader_indirect, swangle_indirect and guest, and today's
+# first run under guest went the same way; this time try without Vulkan.
 gpu=swiftshader_indirect
-case "$IMG" in *android-36.1*|*android-37*) gpu=guest ;; esac
-echo "gpu=$gpu" > "$OUT/gpu.txt"
+extra=""
+case "$IMG" in *android-36.1*|*android-37*) extra="-feature -Vulkan" ;; esac
+echo "gpu=$gpu $extra" > "$OUT/gpu.txt"
+# The adb server first, so its key exists for the emulator to hand to a
+# Play Store image, which otherwise leaves adb unauthorized.
+"$ADB" start-server
+ls -l "$HOME/.android/" >> "$OUT/gpu.txt" 2>&1
 "$ANDROID_HOME/emulator/emulator" -avd sc -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -partition-size 8192 \
-  -gpu $gpu -memory 4096 -camera-back none -camera-front none \
+  -gpu $gpu $extra -memory 4096 -camera-back none -camera-front none \
   > "$WORK/emulator.log" 2>&1 &
 emu=$!
-"$ADB" start-server
 wait_boot() {
   for _ in $(seq 1 180); do
     [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && return 0
@@ -125,11 +131,25 @@ python3 -I "$CHECK/resultsrv.py" "$CHECK/probe.html" "$OUT/results" 2> "$OUT/res
 rsrv=$!
 
 cap_start() { sudo tcpdump -i lo -U -s 0 -w "$1" 'tcp port 10443' > /dev/null 2> "$1.log" & CAP=$!; sleep 1.5; }
-cap_stop() { sleep 1; sudo kill -INT $CAP; wait $CAP 2>/dev/null;"$WORK/hellocap.bin" pcap "$1" 10443 > "$1-hellos.json" 2> "$1-hellos.err"; }
-shot() { "$ADB" exec-out screencap -p > "$1" 2>/dev/null; }
+# Stop tcpdump by name (sudo did not pass a signal on to it on macOS), wait
+# at most 15 seconds, then read the hellos out of the capture.
+cap_stop() {
+  sleep 1
+  sudo pkill -INT -x tcpdump
+  for _ in $(seq 1 15); do pgrep -x tcpdump > /dev/null || break; sleep 1; done
+  sudo pkill -KILL -x tcpdump 2>/dev/null
+  "$WORK/hellocap.bin" pcap "$1" 10443 > "$1-hellos.json" 2> "$1-hellos.err"
+}
+# A screenshot for the artifact, and the screen's text for the log.
+shot() {
+  timeout 30 "$ADB" exec-out screencap -p > "$1" 2>/dev/null
+  timeout 60 "$ADB" shell uiautomator dump /data/local/tmp/ui.xml > /dev/null 2>&1
+  timeout 30 "$ADB" shell cat /data/local/tmp/ui.xml 2>/dev/null | tr -d '\r' \
+    | grep -oE '(text|content-desc)="[^"]+"' > "${1%.png}.screen.txt"
+}
 chrome_open() {
-  "$ADB" shell am force-stop $CHROME
-  "$ADB" shell am start -W -a android.intent.action.VIEW -d "$1" -n $CHROME/com.google.android.apps.chrome.Main 2>&1 | tr -d '\r'
+  timeout 30 "$ADB" shell am force-stop $CHROME
+  timeout 90 "$ADB" shell am start -W -a android.intent.action.VIEW -d "$1" -n $CHROME/com.google.android.apps.chrome.Main 2>&1 | tr -d '\r'
 }
 
 # --- Measure ----------------------------------------------------------------
@@ -140,7 +160,7 @@ for label in 1759 1801; do
   esac
   dir="$OUT/at-$label"
   mkdir -p "$dir"
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk exec "$WORK/howsmyssl" \
+  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk HOWSMYSSL_ANSWER_LOG="$dir/answers.jsonl" exec "$WORK/howsmyssl" \
       -httpsAddr=127.0.0.1:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       > "$dir/server.stdout.log" 2> "$dir/server.stderr.log") &
   srv=$!
@@ -153,13 +173,13 @@ for label in 1759 1801; do
 
   # 1. Chrome's own network stack, from a page: its answer comes back to us.
   cap_start "$dir/chrome-fetch.pcap"
-  for try in 1 2 3; do
+  for try in 1; do
     tag="chrome-$label-$try"
     chrome_open "http://localhost:8765/probe.html?tag=$tag" >> "$dir/chrome-fetch.am.txt"
-    for _ in $(seq 1 60); do [ -s "$OUT/results/$tag.json" ] && break; sleep 2; done
+    for _ in $(seq 1 30); do [ -s "$OUT/results/$tag.json" ] && break; sleep 2; done
     shot "$dir/chrome-fetch-$try.png"
     [ -s "$OUT/results/$tag.json" ] && { cp "$OUT/results/$tag.json" "$dir/chrome-fetch.json"; break; }
-    "$ADB" shell dumpsys activity activities 2>&1 | tr -d '\r' | grep -E 'mResumedActivity|topResumedActivity' >> "$dir/chrome-fetch.am.txt"
+    timeout 30 "$ADB" shell dumpsys activity activities 2>&1 | tr -d '\r' | grep -E 'mResumedActivity|topResumedActivity' >> "$dir/chrome-fetch.am.txt"
   done
   cap_stop "$dir/chrome-fetch.pcap"
 

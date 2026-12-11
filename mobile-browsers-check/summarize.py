@@ -88,6 +88,27 @@ for name, d, b in places:
         gcr = gc.get("rating") if isinstance(gc, dict) else "?"
         print("\t".join([name, clock, b] + [str(x) for x in r[:4]] + [r[4], r[5], str(gcr)]))
 print()
+print("place\tclock\tserver-side answers (every /a/check the server answered; count, client, rating, TLS, post-quantum, groups)")
+for name, d, b in places:
+    for at in sorted(glob.glob(os.path.join(d, "at-*"))):
+        clock = os.path.basename(at)[3:]
+        seen = {}
+        try:
+            lines = open(os.path.join(at, "answers.jsonl"), errors="replace").read().splitlines()
+        except OSError:
+            lines = []
+        for ln in lines:
+            try:
+                j = json.loads(ln)
+                a = json.loads(j["answer_body"])
+            except (ValueError, KeyError):
+                continue
+            k = "%s | %s | %s | %s | %s" % (browser(j.get("user_agent")) if "Go-http-client" not in j.get("user_agent", "") else "go-control",
+                                           a.get("rating"), a.get("tls_version"), a.get("post_quantum_key_agreement"),
+                                           ",".join(nogrease(a.get("given_named_groups"))))
+            seen[k] = seen.get(k, 0) + 1
+        print("\t".join([name, clock, " || ".join("%dx %s" % (n, k) for k, n in seen.items()) or "none"]))
+print()
 print("place\tclock\tcapture\thellos seen on the server's port (GREASE left out)")
 for name, d, b in places:
     for at in sorted(glob.glob(os.path.join(d, "at-*"))):

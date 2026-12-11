@@ -37,9 +37,8 @@ xcrun simctl list devices available -j > "$WORK/devices.json" 2>/dev/null
 go version > "$OUT/go-version.txt" 2>&1
 
 # --- Server from main with the local clock seam, and the helpers -------------
-cp "$CHECK/../windows-switch-check/zz_clock_env.go.txt" "$SITE/zz_clock_env.go"
-(cd "$SITE" && go build -mod=vendor -o "$WORK/howsmyssl" .) || { echo "server build failed"; exit 1; }
-rm "$SITE/zz_clock_env.go"
+bash "$CHECK/build-server.sh" "$SITE" "$CHECK" "$WORK/howsmyssl" > "$OUT/server-build.txt" 2>&1 \
+  || { cat "$OUT/server-build.txt"; echo "server build failed"; exit 1; }
 for t in gocontrol:../macos-switch-check/gocontrol/main.go.txt hellocap:hellocap/main.go.txt; do
   n=${t%%:*}; src=${t#*:}
   mkdir -p "$WORK/$n"
@@ -56,7 +55,7 @@ rsrv=$!
 
 start_server() {
   local clk=$1 dir=$2
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk exec "$WORK/howsmyssl" \
+  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk HOWSMYSSL_ANSWER_LOG="$dir/answers.jsonl" exec "$WORK/howsmyssl" \
       -httpsAddr=:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       >> "$dir/server.stdout.log" 2>> "$dir/server.stderr.log") &
   SRV=$!
@@ -69,7 +68,15 @@ start_server() {
 }
 stop_server() { kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; sleep 1; }
 cap_start() { sudo tcpdump -i lo0 -U -s 0 -w "$1" 'tcp port 10443' > /dev/null 2> "$1.log" & CAP=$!; sleep 1.5; }
-cap_stop() { sleep 1; sudo kill -INT $CAP; wait $CAP 2>/dev/null; "$WORK/hellocap.bin" pcap "$1" 10443 > "$1-hellos.json" 2> "$1-hellos.err"; }
+# Stop tcpdump by name (sudo did not pass a signal on to it on macOS), wait
+# at most 15 seconds, then read the hellos out of the capture.
+cap_stop() {
+  sleep 1
+  sudo pkill -INT -x tcpdump
+  for _ in $(seq 1 15); do pgrep -x tcpdump > /dev/null || break; sleep 1; done
+  sudo pkill -KILL -x tcpdump 2>/dev/null
+  "$WORK/hellocap.bin" pcap "$1" 10443 > "$1-hellos.json" 2> "$1-hellos.err"
+}
 
 CLOCKS=("1759 2026-12-14T17:59:00Z" "1801 2026-12-14T18:01:00Z")
 
@@ -97,12 +104,12 @@ while read -r rt_id rt_ver udid <&3; do
 
     # 1. Safari's own network stack, from a page: its answer comes back to us.
     cap_start "$dir/safari-fetch.pcap"
-    for try in 1 2 3; do
+    for try in 1; do
       tag="safari-$rt_ver-$label-$try"
-      xcrun simctl terminate "$udid" $SAFARI > /dev/null 2>&1
+      limit 30 xcrun simctl terminate "$udid" $SAFARI > /dev/null 2>&1
       limit 60 xcrun simctl openurl "$udid" "http://localhost:8765/probe.html?tag=$tag" >> "$dir/safari-fetch.open.txt" 2>&1
       echo "openurl exit $? try $try" >> "$dir/safari-fetch.open.txt"
-      for _ in $(seq 1 60); do [ -s "$OUT/results/$tag.json" ] && break; sleep 2; done
+      for _ in $(seq 1 30); do [ -s "$OUT/results/$tag.json" ] && break; sleep 2; done
       limit 30 xcrun simctl io "$udid" screenshot "$dir/safari-fetch-$try.png" > /dev/null 2>&1
       [ -s "$OUT/results/$tag.json" ] && { cp "$OUT/results/$tag.json" "$dir/safari-fetch.json"; break; }
     done
@@ -110,12 +117,12 @@ while read -r rt_id rt_ver udid <&3; do
 
     # 2. A plain navigation to the API, for its hello alone.
     cap_start "$dir/safari-nav.pcap"
-    xcrun simctl terminate "$udid" $SAFARI > /dev/null 2>&1
+    limit 30 xcrun simctl terminate "$udid" $SAFARI > /dev/null 2>&1
     limit 60 xcrun simctl openurl "$udid" "$URL" > "$dir/safari-nav.open.txt" 2>&1
     sleep 12
     limit 30 xcrun simctl io "$udid" screenshot "$dir/safari-nav.png" > /dev/null 2>&1
     cap_stop "$dir/safari-nav.pcap"
-    xcrun simctl terminate "$udid" $SAFARI > /dev/null 2>&1
+    limit 30 xcrun simctl terminate "$udid" $SAFARI > /dev/null 2>&1
 
     "$WORK/gocontrol.bin" "$URL" "$dir/go-control.json" "$CA" 2> "$dir/go-control.err"
     stop_server

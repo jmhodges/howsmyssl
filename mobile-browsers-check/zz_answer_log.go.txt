@@ -1,0 +1,38 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+)
+
+// Local check only, never committed to main: when HOWSMYSSL_ANSWER_LOG names
+// a file, every /a/check answer the server renders is appended to it as one
+// JSON line, with the request's User-Agent, so the answer a browser got is
+// saved on the server's side. build-server.sh adds the one call to it.
+var answerLogMu sync.Mutex
+
+func answerLog(r *http.Request, body []byte) {
+	p := os.Getenv("HOWSMYSSL_ANSWER_LOG")
+	if p == "" {
+		return
+	}
+	line, _ := json.Marshal(map[string]any{
+		"time":        time.Now().UTC().Format(time.RFC3339Nano),
+		"remote":      r.RemoteAddr,
+		"path":        r.URL.Path,
+		"user_agent":  r.Header.Get("User-Agent"),
+		"origin":      r.Header.Get("Origin"),
+		"answer_body": string(body),
+	})
+	answerLogMu.Lock()
+	defer answerLogMu.Unlock()
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Write(append(line, '\n'))
+}

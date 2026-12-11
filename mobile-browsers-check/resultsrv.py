@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 
 PAGE = open(sys.argv[1], "rb").read()
 OUT = os.path.abspath(sys.argv[2])
@@ -26,7 +27,23 @@ class H(http.server.BaseHTTPRequestHandler):
                                          self.headers.get("User-Agent", "")))
 
     def do_GET(self):
-        if self.path.startswith("/probe.html"):
+        if self.path.startswith("/result-get?"):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            tag = re.sub(r"[^A-Za-z0-9._-]", "", (q.get("tag") or ["none"])[0])
+            try:
+                obj = json.loads((q.get("d") or ["{}"])[0])
+            except ValueError:
+                obj = {"unparsed": (q.get("d") or [""])[0]}
+            obj["post_user_agent"] = self.headers.get("User-Agent", "")
+            obj["via"] = "navigation"
+            if not os.path.exists(os.path.join(OUT, tag + ".json")):
+                with open(os.path.join(OUT, tag + ".json"), "w") as f:
+                    json.dump(obj, f, indent=1)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"saved")
+        elif self.path.startswith("/probe.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -37,6 +54,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        LOG.write("%s %s POST begins %s\n" % (time.strftime("%H:%M:%S"), self.client_address[0], self.path))
         m = re.search(r"tag=([A-Za-z0-9._-]+)", self.path)
         n = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(n).decode("utf-8", "replace")
