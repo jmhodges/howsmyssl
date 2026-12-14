@@ -61,10 +61,11 @@ func TestDecemberCutoverBoundary(t *testing.T) {
 		{
 			name: "TLS12WithPQ",
 			conn: func(t *testing.T) *tls.Conn {
-				return connectZtls(t, &ztls.Config{
-					MaxVersion:       ztls.VersionTLS12,
-					CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519},
-				})
+				c := connectZtls(t, fxTLS12PQConfig())
+				if !pullClientInfo(c, preCutover).PostQuantumKeyAgreement {
+					t.Fatal("the TLS 1.2 client sent no post-quantum group")
+				}
+				return c
 			},
 			wantBefore: improvable,
 			wantAfter:  bad,
