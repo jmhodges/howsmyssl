@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/logging v1.21.1
 	github.com/dgryski/go-topk v0.0.0-20191119021947-593b4f2374c9
 	github.com/google/go-cmp v0.7.0
-	github.com/zmap/zcrypto v0.0.0-20261121201429-2f4b44a7a06d
+	github.com/zmap/zcrypto v0.0.0-20261211194025-ad9283931e73
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	golang.org/x/oauth2 v0.38.0

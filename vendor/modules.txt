@@ -116,7 +116,7 @@ github.com/googleapis/gax-go/v2/iterator
 # github.com/weppos/publicsuffix-go v0.50.4-0.20261109160800-8c84761b913c
 ## explicit; go 1.24.0
 github.com/weppos/publicsuffix-go/publicsuffix
-# github.com/zmap/zcrypto v0.0.0-20261121201429-2f4b44a7a06d
+# github.com/zmap/zcrypto v0.0.0-20261211194025-ad9283931e73
 ## explicit; go 1.27.0
 github.com/zmap/zcrypto/cryptobyte
 github.com/zmap/zcrypto/cryptobyte/asn1

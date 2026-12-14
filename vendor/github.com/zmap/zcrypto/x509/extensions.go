@@ -58,6 +58,10 @@ type CertificateExtensions struct {
 	CABFOrganizationIdentifier     *CABFOrganizationIdentifier      `json:"cabf_organization_id,omitempty"`
 	QCStatements                   *QCStatements                    `json:"qc_statements,omitempty"`
 	StepProvisioner                *StepProvisioner                 `json:"step_provisioner,omitempty"`
+
+	// Entries in SignedCertificateTimestampList whose version is not RFC 6962
+	// v1 (0x00), kept as their raw TLS-serialized bytes.
+	UnknownSignedCertificateTimestamps [][]byte `json:"unknown_signed_certificate_timestamps,omitempty"`
 }
 
 type UnknownCertificateExtensions []pkix.Extension
@@ -810,6 +814,7 @@ func (c *Certificate) JsonifyExtensions() (*CertificateExtensions, UnknownCertif
 			exts.SubjectKeyID = c.SubjectKeyId
 		} else if e.Id.Equal(oidExtSignedCertificateTimestampList) {
 			exts.SignedCertificateTimestampList = c.SignedCertificateTimestampList
+			exts.UnknownSignedCertificateTimestamps = c.UnknownSignedCertificateTimestamps
 		} else if e.Id.Equal(oidExtensionCTPrecertificatePoison) {
 			exts.IsPrecert = true
 		} else if e.Id.Equal(oidBRTorServiceDescriptor) {

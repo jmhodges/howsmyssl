@@ -933,6 +933,13 @@ type Certificate struct {
 	// CT
 	SignedCertificateTimestampList []*ct.SignedCertificateTimestamp
 
+	// UnknownSignedCertificateTimestamps holds entries from the
+	// SignedCertificateTimestampList extension whose version is not RFC 6962
+	// v1 (0x00), stored as their raw TLS-serialized bytes. Certificates
+	// carrying such entries still parse; callers that understand newer
+	// versions (for example TransItem entries) can inspect them here.
+	UnknownSignedCertificateTimestamps [][]byte
+
 	// QWACS
 	CABFOrganizationIdentifier *CABFOrganizationIdentifier
 	QCStatements               *QCStatements
@@ -2316,7 +2323,20 @@ func parseSignedCertificateTimestampList(out *Certificate, ext pkix.Extension) e
 			if !(sctLength <= len(scts)) {
 				return errors.New("malformed SCT extension: incomplete SCT")
 			}
-			sct, err := ct.DeserializeSCT(bytes.NewReader(scts[headerLength:sctLength]))
+			entry := scts[headerLength:sctLength]
+			if len(entry) > 0 && entry[0] != byte(ct.V1) {
+				// RFC 6962 defines only version 0x00. Later specifications
+				// embed entries with a different first octet in the same
+				// extension (for example TransItem witnesses). Keep the raw
+				// entry so the certificate still parses, and let callers that
+				// understand the newer format inspect it.
+				raw := make([]byte, len(entry))
+				copy(raw, entry)
+				out.UnknownSignedCertificateTimestamps = append(out.UnknownSignedCertificateTimestamps, raw)
+				scts = scts[sctLength:]
+				continue
+			}
+			sct, err := ct.DeserializeSCT(bytes.NewReader(entry))
 			if err != nil {
 				return fmt.Errorf("malformed SCT extension: SCT parse err: %v", err)
 			}
