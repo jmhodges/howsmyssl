@@ -392,8 +392,18 @@ type apiHandler struct {
 	allowLogger *slog.Logger
 }
 
+// maxAPIBodyBytes is the most of a request body the API will read. The API
+// takes its two parameters, callback and key, from the query string, but
+// r.FormValue also reads them from a form in the body, so a caller that
+// posts them as a form keeps working. Nothing else in the body is used.
+const maxAPIBodyBytes = 16 << 10
+
 func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	apiRequests.Add(1)
+
+	// Without this limit r.FormValue reads a form of many megabytes into
+	// memory, and writes the files of a larger multipart form to disk.
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
 
 	detectedDomain, ok := ah.oa.Allow(r)
 
@@ -405,6 +415,10 @@ func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ah.allowLogger.InfoContext(r.Context(), "API allowance decision", "detectedDomain", detectedDomain, "allowed", ok, "originHeader", r.Header.Get("Origin"), "referrerHeader", r.Header.Get("Referer"))
 	handleTLSClientInfo(w, r, apiStatuses, renderJSON)
 }
+
+// ratingClock is the clock that handleTLSClientInfo rates clients by. Tests
+// swap it to check the dated rating cutovers through the real handlers.
+var ratingClock = time.Now
 
 func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *clientInfo) ([]byte, int, string, error)) {
 	// Instead of using w.(http.Hijacker).Hijack to pull the underlying
@@ -419,7 +433,7 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 		response500(w, r)
 		return
 	}
-	data := pullClientInfo(tc, time.Now())
+	data := pullClientInfo(tc, ratingClock())
 	bs, status, contentType, err := render(r, data)
 	if err != nil {
 		log.Printf("handleTLSClientInfo: unable to execute render: %s\n", err)
