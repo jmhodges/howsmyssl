@@ -1,6 +1,6 @@
 module github.com/jmhodges/howsmyssl
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cloud.google.com/go/logging v1.21.1
