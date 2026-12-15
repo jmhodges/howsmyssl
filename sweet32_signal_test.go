@@ -14,8 +14,11 @@ import (
 // last real suite, where they can't tell "skip" from "end the run".
 //
 // The client negotiates TLS 1.3 and lists a post-quantum group, so that the
-// flagged suite alone makes it Bad. Its own TLS 1.3 suites come after the
-// ones asked for.
+// flagged suite alone makes it Bad. It lists the TLS 1.3 suites itself, after
+// the four the test is about: with ForceSuites, a zcrypto/tls that sends
+// CipherSuites as they are adds none, and the server refuses a TLS 1.3
+// handshake that lists none. A zcrypto/tls that adds its own sends them
+// twice, which changes nothing here.
 func TestSweet32SignalValueMidList(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -31,6 +34,9 @@ func TestSweet32SignalValueMidList(t *testing.T) {
 					ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 					tc.signal,
 					ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+					ztls.TLS_AES_128_GCM_SHA256,
+					ztls.TLS_AES_256_GCM_SHA384,
+					ztls.TLS_CHACHA20_POLY1305_SHA256,
 				},
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
