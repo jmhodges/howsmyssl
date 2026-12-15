@@ -10,9 +10,10 @@ import (
 
 // A TLS 1.0 connection is rated Bad for its version, but the version the
 // rating goes by is raised by a higher one in supported_versions, TLS 1.3
-// drafts included. For a client that lists a draft and gets TLS 1.0 anyway,
-// only the BEAST finding makes it Bad, so that term of the Bad rule decides
-// a rating. This holds whether the drafts raise the version or not.
+// drafts included. For a client that lists a draft and a post-quantum group
+// and gets TLS 1.0 anyway, only the BEAST finding makes it Bad, so that term
+// of the Bad rule decides a rating. This holds whether the drafts raise the
+// version or not.
 func TestRatingBranchBEASTDecidesWithDraftListed(t *testing.T) {
 	h := branchHello{
 		suites:            []uint16{ztls.TLS_RSA_WITH_AES_128_CBC_SHA, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
@@ -33,16 +34,12 @@ func TestRatingBranchBEASTDecidesWithDraftListed(t *testing.T) {
 	if v := c.ConnectionState().Version; v != tls.VersionTLS10 {
 		t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS10, v)
 	}
-	for name, ci := range map[string]*clientInfo{
-		"before the cutovers":     pullClientInfo(c, preCutover),
-		"at the December cutover": pullClientInfo(c, atDecemberCutover),
-	} {
-		if !ci.BEASTVuln {
-			t.Errorf("%s, BEASTVuln: want true, got false", name)
-		}
-		if ci.Rating != bad {
-			t.Errorf("%s, Rating: want %s, got %s", name, bad, ci.Rating)
-		}
+	ci := pullClientInfo(c)
+	if !ci.BEASTVuln {
+		t.Errorf("BEASTVuln: want true, got false")
+	}
+	if ci.Rating != bad {
+		t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
 	}
 }
 

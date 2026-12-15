@@ -240,7 +240,7 @@ func TestBEASTWatchedSuites(t *testing.T) {
 				MaxVersion:   ztls.VersionTLS10,
 				CipherSuites: []uint16{suite},
 			})
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
 			if !ci.AbleToDetectNMinusOneSplitting {
 				t.Errorf("AbleToDetectNMinusOneSplitting: want true, got false")
 			}

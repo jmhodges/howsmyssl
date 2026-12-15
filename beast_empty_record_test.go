@@ -105,7 +105,7 @@ func TestBEASTEmptyFirstRecordIsSplitting(t *testing.T) {
 	if !bytes.Equal(r.recv, sent) {
 		t.Fatalf("server read %q, want %q", r.recv, sent)
 	}
-	ci := pullClientInfo(r.conn, preCutover)
+	ci := pullClientInfo(r.conn)
 	if !ci.AbleToDetectNMinusOneSplitting {
 		t.Errorf("AbleToDetectNMinusOneSplitting: want true, got false")
 	}

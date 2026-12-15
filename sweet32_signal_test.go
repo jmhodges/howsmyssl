@@ -12,6 +12,10 @@ import (
 // run: the 3DES suite still has a real suite after it, so it is still
 // flagged for Sweet32. TestSweet32 only puts signalling values after the
 // last real suite, where they can't tell "skip" from "end the run".
+//
+// The client negotiates TLS 1.3 and lists a post-quantum group, so that the
+// flagged suite alone makes it Bad. Its own TLS 1.3 suites come after the
+// ones asked for.
 func TestSweet32SignalValueMidList(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -22,16 +26,20 @@ func TestSweet32SignalValueMidList(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := connectZtls(t, &ztls.Config{
-				MaxVersion: ztls.VersionTLS12,
 				CipherSuites: []uint16{
 					ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
 					ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 					tc.signal,
 					ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
 				},
-				ForceSuites: true,
+				ForceSuites:      true,
+				CurvePreferences: postQuantumTestGroups(),
 			})
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
+			wantTLS13WithPostQuantum(t, ci)
+			if given := withoutTLS13Suites(ci.GivenCipherSuites); len(given) != 4 {
+				t.Fatalf("cipher suites given before the TLS 1.3 ones: want 4, got %v", ci.GivenCipherSuites)
+			}
 			want := map[string][]string{"TLS_RSA_WITH_3DES_EDE_CBC_SHA": {sweet32Reason}}
 			if !cmp.Equal(want, ci.InsecureCipherSuites) {
 				t.Errorf("InsecureCipherSuites: want %v, got %v", want, ci.InsecureCipherSuites)
