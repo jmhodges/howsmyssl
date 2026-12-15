@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"expvar"
 	"flag"
 	"fmt"
@@ -56,6 +57,8 @@ var (
 	allowLogName   = flag.String("allowLogName", "test_howsmyssl_allowance_checks", "the name to Google Cloud Logging log to send API allowance check data to")
 	adminAddr      = flag.String("adminAddr", "localhost:4567", "address to boot the admin server on")
 	headless       = flag.Bool("headless", false, "Run without templates")
+
+	clientStatsInterval = flag.Duration("clientStatsInterval", 0, "how often to write, to stdout, counts of the TLS features clients offered (one count per report built, summed over all clients, rounded to tens; nothing is written for fewer than 100 reports, or for a feature that fewer than 10 offered). 0 turns the counting off; otherwise at least 1m")
 
 	apiVars         = expvar.NewMap("api")
 	staticVars      = expvar.NewMap("static")
@@ -180,6 +183,10 @@ func main() {
 
 	stdoutLogger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	requestLogger := stdoutLogger.WithGroup("requests")
+	reportStats, err = startClientStats(context.Background(), *clientStatsInterval, stdoutLogger.WithGroup("clientStats"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	m := tlsMux(
 		routeHost,
 		redirectHost,
@@ -246,6 +253,7 @@ func main() {
 	wg.Wait()
 	cancel()
 	gclog.Flush()
+	reportStats.close()
 }
 
 // Returns routeHost, redirectHost
@@ -392,8 +400,18 @@ type apiHandler struct {
 	allowLogger *slog.Logger
 }
 
+// maxAPIBodyBytes is the most of a request body the API will read. The API
+// takes its two parameters, callback and key, from the query string, but
+// r.FormValue also reads them from a form in the body, so a caller that
+// posts them as a form keeps working. Nothing else in the body is used.
+const maxAPIBodyBytes = 16 << 10
+
 func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	apiRequests.Add(1)
+
+	// Without this limit r.FormValue reads a form of many megabytes into
+	// memory, and writes the files of a larger multipart form to disk.
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
 
 	detectedDomain, ok := ah.oa.Allow(r)
 
@@ -405,6 +423,11 @@ func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ah.allowLogger.InfoContext(r.Context(), "API allowance decision", "detectedDomain", detectedDomain, "allowed", ok, "originHeader", r.Header.Get("Origin"), "referrerHeader", r.Header.Get("Referer"))
 	handleTLSClientInfo(w, r, apiStatuses, renderJSON)
 }
+
+// reportStats counts what clients offer across the reports that
+// handleTLSClientInfo builds. It is nil, and counts nothing, unless
+// -clientStatsInterval is set.
+var reportStats *clientStats
 
 func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *clientInfo) ([]byte, int, string, error)) {
 	// Instead of using w.(http.Hijacker).Hijack to pull the underlying
@@ -419,7 +442,10 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 		response500(w, r)
 		return
 	}
-	data := pullClientInfo(tc, time.Now())
+	data := pullClientInfo(tc)
+	if reportStats != nil {
+		reportStats.observe(tc.ConnectionState(), data.Rating)
+	}
 	bs, status, contentType, err := render(r, data)
 	if err != nil {
 		log.Printf("handleTLSClientInfo: unable to execute render: %s\n", err)
@@ -569,12 +595,28 @@ func makeStaticHandler(stats *statusStats) http.HandlerFunc {
 	if err != nil {
 		log.Fatalf("unable to create static file sub-filesystem: %s", err)
 	}
-	h := http.StripPrefix("/s/", http.FileServer(http.FS(sub)))
+	h := http.StripPrefix("/s/", http.FileServer(http.FS(notFoundOnInvalidPath{sub})))
 	return func(w http.ResponseWriter, r *http.Request) {
 		staticRequests.Add(1)
 		w = &statWriter{w: w, stats: stats}
 		h.ServeHTTP(w, r)
 	}
+}
+
+// notFoundOnInvalidPath is an fs.FS that answers a name fs.ValidPath refuses,
+// like one that isn't valid UTF-8 ("/s/%ff"), with fs.ErrNotExist instead of
+// the fs.ErrInvalid that fs.Sub gives. http.FileServer turns fs.ErrInvalid into
+// a 500, and a request for a file we don't have is a 404.
+type notFoundOnInvalidPath struct {
+	fs.FS
+}
+
+func (f notFoundOnInvalidPath) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	if errors.Is(err, fs.ErrInvalid) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return file, err
 }
 
 func ratingSpan(r rating) template.HTML {
@@ -708,7 +750,10 @@ func (lw *logResponseWriter) loggedStatus() int {
 type acmeRedirect string
 
 func (a acmeRedirect) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
+	// The path goes into Location as the client escaped it. r.URL.Path is
+	// decoded, so "%3F" or "%2F" there would change where the redirect goes,
+	// and "%00" would put a raw control byte in the header.
+	p := r.URL.EscapedPath()
 	if string(a) == "" {
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusNotFound)
