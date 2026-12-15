@@ -84,10 +84,8 @@ func TestLegacy3DESClientGetsReport(t *testing.T) {
 			wantSuite: ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 			wantGiven: []string{"TLS_RSA_WITH_3DES_EDE_CBC_SHA"},
 			wantTLS:   "TLS 1.2",
-			// The handler rates with the wall clock, and a TLS 1.2
-			// client goes from Improvable to Bad on 2026-12-14, so this
-			// accepts either. See the check on okay below.
-			wantRating: "",
+			// TLS 1.2 alone makes the client Bad, too.
+			wantRating: bad,
 		},
 		{
 			name:       "TLS12-ECDHE-RSA-3DES",
@@ -97,7 +95,7 @@ func TestLegacy3DESClientGetsReport(t *testing.T) {
 			wantGiven:  []string{"TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA"},
 			wantTLS:    "TLS 1.2",
 			wantEphem:  true,
-			wantRating: "",
+			wantRating: bad,
 		},
 		{
 			name:    "TLS10-IE8-on-XP",
@@ -192,11 +190,8 @@ func TestLegacy3DESClientGetsReport(t *testing.T) {
 			if ci.EphemeralKeysSupported != tt.wantEphem {
 				t.Errorf("ephemeral_keys_supported: want %t, got %t", tt.wantEphem, ci.EphemeralKeysSupported)
 			}
-			if tt.wantRating != "" && ci.Rating != tt.wantRating {
+			if ci.Rating != tt.wantRating {
 				t.Errorf("rating: want %#v, got %#v", tt.wantRating, ci.Rating)
-			}
-			if ci.Rating == okay {
-				t.Errorf("rating: a client limited to %s and %v should never be %#v", tt.wantTLS, tt.wantGiven, okay)
 			}
 		})
 	}
@@ -212,7 +207,7 @@ func TestLegacy3DESClientGetsReport(t *testing.T) {
 			CipherSuites: ie8XPSuites,
 			ForceSuites:  true,
 		}
-		ci := pullClientInfo(connectZtls(t, clientConf), preCutover)
+		ci := pullClientInfo(connectZtls(t, clientConf))
 		for _, s := range []string{"TLS_RSA_WITH_3DES_EDE_CBC_SHA", "TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA"} {
 			if len(ci.InsecureCipherSuites[s]) == 0 {
 				t.Errorf("insecure cipher suites: want %s called out, got %v", s, ci.InsecureCipherSuites)
