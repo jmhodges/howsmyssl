@@ -76,7 +76,9 @@ var fewBitCipherSuites = map[string]bool{
 // Unlike the 3DES ones in sweet32CipherSuites, these count against a client
 // wherever they are in its list. 3DES is tolerated as a last resort because
 // TLS 1.0 and 1.1 made it mandatory to implement, so some servers have nothing
-// else. IDEA was never mandatory, and RFC 5469 removed it from TLS in 2009.
+// else. IDEA was never mandatory, and TLS 1.2 (RFC 5246) removed it. RFC 5469
+// keeps a record of the DES and IDEA suites and says why they are no longer
+// recommended.
 //
 // Generated with:
 //
