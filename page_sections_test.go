@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	ztls "github.com/zmap/zcrypto/tls"
 
@@ -65,19 +64,11 @@ var pageSectionOrder = []string{
 var pageSectionPhrases = map[string][]string{
 	pageSectionVersion: {
 		pageVersionTLS13,
-		pageVersionTLS12Okay,
-		pageVersionTLS12Late,
-		pageVersionTLS12BadSoon,
-		pageVersionTLS11Improvable,
-		pageVersionTLS11Bad,
+		pageVersionTLS12,
+		pageVersionTLS11,
 		pageVersionOld,
 	},
-	pageSectionPostQuantum: {
-		pagePostQuantumYes,
-		pagePostQuantumNo,
-		pagePostQuantumImprovableSoon,
-		pagePostQuantumImprovableNow,
-	},
+	pageSectionPostQuantum: {pagePostQuantumYes, pagePostQuantumNo},
 	pageSectionEphemeral:   {pageEphemeralYes, pageEphemeralNo},
 	pageSectionTickets:     {pageTicketsYes, pageTicketsNo},
 	pageSectionCompression: {pageCompressionYes, pageCompressionNo},
@@ -93,18 +84,13 @@ var pageSectionPhrases = map[string][]string{
 }
 
 const (
-	pageVersionTLS13           = "fastest, most secure"
-	pageVersionTLS12Okay       = "being phased out"
-	pageVersionTLS12Late       = "no longer to be used"
-	pageVersionTLS12BadSoon    = "TLS 1.2 clients will be marked as Bad"
-	pageVersionTLS11Improvable = "not susceptible to the BEAST attack"
-	pageVersionTLS11Bad        = "forward secrecy baked-in"
-	pageVersionOld             = "very old"
+	pageVersionTLS13 = "fastest, most secure"
+	pageVersionTLS12 = "no longer to be used"
+	pageVersionTLS11 = "forward secrecy baked-in"
+	pageVersionOld   = "very old"
 
-	pagePostQuantumYes            = "Your client supports post-quantum key agreement"
-	pagePostQuantumNo             = "Your client does not support post-quantum key agreement"
-	pagePostQuantumImprovableSoon = "will be marked as Improvable"
-	pagePostQuantumImprovableNow  = "are marked as Improvable"
+	pagePostQuantumYes = "Your client supports post-quantum key agreement"
+	pagePostQuantumNo  = "Your client does not support post-quantum key agreement"
 
 	pageEphemeralYes = "Ephemeral keys are used in some"
 	pageEphemeralNo  = "Ephemeral keys are not used in any"
@@ -133,11 +119,9 @@ type pageSectionWant struct {
 	// label is the rating in the section's label, or "" for a section
 	// that must have no label.
 	label rating
-	// phrases must each be in the section's text.
+	// phrases must each be in the section's text. Every other phrase of
+	// pageSectionPhrases for the section must be missing.
 	phrases []string
-	// unchecked are phrases of pageSectionPhrases that may or may not be
-	// there. Every phrase in neither list must be missing.
-	unchecked []string
 }
 
 // pageSectionWants says what each section must show for ci. It is the page's
@@ -151,40 +135,17 @@ func pageSectionWants(ci *clientInfo) map[string]pageSectionWant {
 	case "TLS 1.3":
 		wants[pageSectionVersion] = pageSectionWant{label: okay, phrases: []string{using, pageVersionTLS13}}
 	case "TLS 1.2":
-		switch {
-		case ci.TLS12BadCutoverPassed:
-			wants[pageSectionVersion] = pageSectionWant{label: bad, phrases: []string{using, pageVersionTLS12Late}}
-		case ci.TLS12ImprovableCutoverPassed:
-			wants[pageSectionVersion] = pageSectionWant{label: improvable, phrases: []string{using, pageVersionTLS12Late, pageVersionTLS12BadSoon}}
-		default:
-			wants[pageSectionVersion] = pageSectionWant{label: okay, phrases: []string{using, pageVersionTLS12Okay}}
-		}
+		wants[pageSectionVersion] = pageSectionWant{label: bad, phrases: []string{using, pageVersionTLS12}}
 	case "TLS 1.1":
-		if ci.TLS12BadCutoverPassed {
-			wants[pageSectionVersion] = pageSectionWant{label: bad, phrases: []string{using, pageVersionTLS11Bad}}
-		} else {
-			wants[pageSectionVersion] = pageSectionWant{label: improvable, phrases: []string{using, pageVersionTLS11Improvable}}
-		}
+		wants[pageSectionVersion] = pageSectionWant{label: bad, phrases: []string{using, pageVersionTLS11}}
 	default:
 		wants[pageSectionVersion] = pageSectionWant{label: bad, phrases: []string{using, pageVersionOld}}
 	}
 
-	switch {
-	case ci.PostQuantumKeyAgreement:
+	if ci.PostQuantumKeyAgreement {
 		wants[pageSectionPostQuantum] = pageSectionWant{label: okay, phrases: []string{pagePostQuantumYes}}
-	case ci.NoPQBadCutoverPassed:
-		// Which dates this branch gives is left unchecked: after the
-		// December cutover the page still gives the dates as they were
-		// before June, and a fix for that is waiting.
-		wants[pageSectionPostQuantum] = pageSectionWant{
-			label:     bad,
-			phrases:   []string{pagePostQuantumNo},
-			unchecked: []string{pagePostQuantumImprovableSoon, pagePostQuantumImprovableNow},
-		}
-	case ci.NoPQImprovableCutoverPassed:
-		wants[pageSectionPostQuantum] = pageSectionWant{label: improvable, phrases: []string{pagePostQuantumNo, pagePostQuantumImprovableNow}}
-	default:
-		wants[pageSectionPostQuantum] = pageSectionWant{label: okay, phrases: []string{pagePostQuantumNo, pagePostQuantumImprovableSoon}}
+	} else {
+		wants[pageSectionPostQuantum] = pageSectionWant{label: bad, phrases: []string{pagePostQuantumNo}}
 	}
 
 	if ci.EphemeralKeysSupported {
@@ -364,7 +325,7 @@ func checkPageSections(ci *clientInfo, page string, sections []pageSection) []st
 			}
 		}
 		for _, p := range pageSectionPhrases[h] {
-			if slices.Contains(w.phrases, p) || slices.Contains(w.unchecked, p) {
+			if slices.Contains(w.phrases, p) {
 				continue
 			}
 			if strings.Contains(s.text, p) {
@@ -387,11 +348,6 @@ func checkPageSections(ci *clientInfo, page string, sections []pageSection) []st
 				if s.heading == h || !strings.Contains(s.text, p) {
 					continue
 				}
-				// The dates of the two cutovers are given in both
-				// the Version and the Post-Quantum sections.
-				if p == pagePostQuantumImprovableSoon && s.heading == pageSectionVersion {
-					continue
-				}
 				errf("section %q holds %q, which belongs to section %q", s.heading, p, h)
 			}
 		}
@@ -412,16 +368,11 @@ func checkPageSections(ci *clientInfo, page string, sections []pageSection) []st
 func TestPageSectionTexts(t *testing.T) {
 	tmpl := loadIndex()
 
-	type cutovers struct {
-		name            string
-		improvable, bad bool
-	}
 	type beast struct{ vuln, ableToDetect bool }
 	var (
-		versions     = []string{"TLS 1.3", "TLS 1.2", "TLS 1.1", "TLS 1.0", "SSL 3.0", "an unknown version of SSL/TLS"}
-		cutoverSteps = []cutovers{{"before June", false, false}, {"after June", true, false}, {"after December", true, true}}
-		beasts       = []beast{{false, false}, {false, true}, {true, false}, {true, true}}
-		insecures    = []map[string][]string{
+		versions  = []string{"TLS 1.3", "TLS 1.2", "TLS 1.1", "TLS 1.0", "SSL 3.0", "an unknown version of SSL/TLS"}
+		beasts    = []beast{{false, false}, {false, true}, {true, false}, {true, true}}
+		insecures = []map[string][]string{
 			{},
 			{"TLS_RSA_WITH_RC4_128_SHA": {rc4Reason}},
 			{
@@ -436,54 +387,47 @@ func TestPageSectionTexts(t *testing.T) {
 		bools   = []bool{false, true}
 	)
 
-	// Every version on each side of the cutovers, with and without
-	// post-quantum key agreement. The other sections each depend on fields
-	// of their own, so they are drawn at random beside those, from a fixed
-	// seed: the same pages on every run.
+	// Every version, with and without post-quantum key agreement. The other
+	// sections each depend on fields of their own, so they are drawn at
+	// random beside those, from a fixed seed: the same pages on every run.
 	rnd := rand.New(rand.NewPCG(1219, 2026))
 	pick := func() bool { return rnd.IntN(2) == 1 }
 	n, failed := 0, 0
 	for _, version := range versions {
-		for _, cut := range cutoverSteps {
-			for _, pq := range bools {
-				for range 8 {
-					b := beasts[rnd.IntN(len(beasts))]
-					ci := &clientInfo{
-						TLSVersion:                     version,
-						TLS12ImprovableCutoverPassed:   cut.improvable,
-						TLS12BadCutoverPassed:          cut.bad,
-						NoPQImprovableCutoverPassed:    cut.improvable,
-						NoPQBadCutoverPassed:           cut.bad,
-						PostQuantumKeyAgreement:        pq,
-						EphemeralKeysSupported:         pick(),
-						BEASTVuln:                      b.vuln,
-						AbleToDetectNMinusOneSplitting: b.ableToDetect,
-						InsecureCipherSuites:           insecures[rnd.IntN(len(insecures))],
-						SessionTicketsSupported:        pick(),
-						TLSCompressionSupported:        pick(),
-						UnknownCipherSuiteSupported:    pick(),
-						// The page shows the rating it is given, so
-						// any will do.
-						Rating: ratings[rnd.IntN(len(ratings))],
-					}
-					if pick() {
-						ci.GivenNamedGroups = []string{"X25519MLKEM768", "x25519", "Unknown named group: 0xfe33"}
-					}
-					if pick() {
-						ci.GivenSignatureAlgorithms = []string{"ecdsa_secp256r1_sha256", "rsa_pss_rsae_sha256"}
-					}
-					n++
-					page, sections := pageSections(t, tmpl, ci)
-					errs := checkPageSections(ci, page, sections)
-					if len(errs) == 0 {
-						continue
-					}
-					failed++
-					if failed > 5 {
-						continue
-					}
-					t.Errorf("%s, %s, client %+v:\n%s", version, cut.name, *ci, strings.Join(errs, "\n"))
+		for _, pq := range bools {
+			for range 24 {
+				b := beasts[rnd.IntN(len(beasts))]
+				ci := &clientInfo{
+					TLSVersion:                     version,
+					PostQuantumKeyAgreement:        pq,
+					EphemeralKeysSupported:         pick(),
+					BEASTVuln:                      b.vuln,
+					AbleToDetectNMinusOneSplitting: b.ableToDetect,
+					InsecureCipherSuites:           insecures[rnd.IntN(len(insecures))],
+					SessionTicketsSupported:        pick(),
+					TLSCompressionSupported:        pick(),
+					UnknownCipherSuiteSupported:    pick(),
+					// The page shows the rating it is given, so any
+					// will do.
+					Rating: ratings[rnd.IntN(len(ratings))],
 				}
+				if pick() {
+					ci.GivenNamedGroups = []string{"X25519MLKEM768", "x25519", "Unknown named group: 0xfe33"}
+				}
+				if pick() {
+					ci.GivenSignatureAlgorithms = []string{"ecdsa_secp256r1_sha256", "rsa_pss_rsae_sha256"}
+				}
+				n++
+				page, sections := pageSections(t, tmpl, ci)
+				errs := checkPageSections(ci, page, sections)
+				if len(errs) == 0 {
+					continue
+				}
+				failed++
+				if failed > 5 {
+					continue
+				}
+				t.Errorf("%s, client %+v:\n%s", version, *ci, strings.Join(errs, "\n"))
 			}
 		}
 	}
@@ -492,23 +436,14 @@ func TestPageSectionTexts(t *testing.T) {
 	}
 }
 
-// TestPageSectionLabelsMatchRating takes the report of real handshakes on
-// each side of the two cutovers, and checks the page against the report: each
-// section shows what the report's fields call for, and the rating at the top
-// is the worst label below it. The session ticket label is left out of
-// "worst", since the rating doesn't count it.
+// TestPageSectionLabelsMatchRating takes the report of real handshakes and
+// checks the page against the report: each section shows what the report's
+// fields call for, and the rating at the top is the worst label below it. The
+// session ticket label is left out of "worst", since the rating doesn't count
+// it.
 func TestPageSectionLabelsMatchRating(t *testing.T) {
 	tmpl := loadIndex()
 
-	times := []struct {
-		name string
-		now  time.Time
-	}{
-		{"BeforeJune", tls12ImprovableCutover.Add(-time.Minute)},
-		{"AfterJune", tls12ImprovableCutover},
-		{"BeforeDecember", tls12BadCutover.Add(-time.Minute)},
-		{"AfterDecember", tls12BadCutover},
-	}
 	clients := []struct {
 		name    string
 		connect func(t *testing.T) *tls.Conn
@@ -523,10 +458,22 @@ func TestPageSectionLabelsMatchRating(t *testing.T) {
 			return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}})
 		}},
 		{"TLS12PostQuantum", func(t *testing.T) *tls.Conn {
-			return connectZtls(t, &ztls.Config{MaxVersion: ztls.VersionTLS12, CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519}})
+			return connectZtls(t, &ztls.Config{MaxVersion: ztls.VersionTLS12, CurvePreferences: postQuantumTestGroups()})
 		}},
 		{"TLS12NoEphemeralKeys", func(t *testing.T) *tls.Conn {
 			return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256}})
+		}},
+		// The one client whose rating is Improvable: it lists a draft of
+		// TLS 1.3 and a post-quantum group, and only a static RSA suite.
+		// The server finishes TLS 1.2 with it, and the report goes by the
+		// draft.
+		{"DraftTLS13NoEphemeralKeys", func(t *testing.T) *tls.Conn {
+			return connectBranchHello(t, branchHello{
+				suites:            []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
+				compression:       []uint8{0},
+				supportedVersions: []uint16{versionTLS13Draft28, tls.VersionTLS12},
+				groups:            []uint16{0x11ec, uint16(ztls.X25519)},
+			})
 		}},
 		{"TLS12RC4", func(t *testing.T) *tls.Conn {
 			return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA}})
@@ -544,49 +491,54 @@ func TestPageSectionLabelsMatchRating(t *testing.T) {
 		string(ratingSpan(improvable)): 1,
 		string(ratingSpan(bad)):        2,
 	}
+	rated := map[rating]bool{}
 	for _, client := range clients {
 		t.Run(client.name, func(t *testing.T) {
-			c := client.connect(t)
-			for _, tc := range times {
-				t.Run(tc.name, func(t *testing.T) {
-					ci := pullClientInfo(c, tc.now)
-					page, sections := pageSections(t, tmpl, ci)
-					for _, e := range checkPageSections(ci, page, sections) {
-						t.Error(e)
-					}
+			ci := pullClientInfo(client.connect(t))
+			rated[ci.Rating] = true
+			page, sections := pageSections(t, tmpl, ci)
+			for _, e := range checkPageSections(ci, page, sections) {
+				t.Error(e)
+			}
 
-					worst := string(ratingSpan(okay))
-					for _, s := range sections {
-						if s.heading == pageSectionTickets {
-							continue
-						}
-						for _, l := range s.labels {
-							if worse[l] > worse[worst] {
-								worst = l
-							}
-						}
+			worst := string(ratingSpan(okay))
+			for _, s := range sections {
+				if s.heading == pageSectionTickets {
+					continue
+				}
+				for _, l := range s.labels {
+					if worse[l] > worse[worst] {
+						worst = l
 					}
-					if worst != string(ratingSpan(ci.Rating)) {
-						t.Errorf("the rating is %q, but the worst label in the sections is %q", ci.Rating, worst)
-					}
+				}
+			}
+			if worst != string(ratingSpan(ci.Rating)) {
+				t.Errorf("the rating is %q, but the worst label in the sections is %q", ci.Rating, worst)
+			}
 
-					// The list of cipher suites, in the order sent.
-					// An item may say more after the suite's name.
-					for _, s := range sections {
-						if s.heading != pageSectionSuites {
-							continue
-						}
-						if len(s.items) != len(ci.GivenCipherSuites) {
-							t.Fatalf("section %q: want %d suites, got %q", s.heading, len(ci.GivenCipherSuites), s.items)
-						}
-						for i, name := range ci.GivenCipherSuites {
-							if s.items[i] != name && !strings.HasPrefix(s.items[i], name+" ") {
-								t.Errorf("section %q: item %d: want %q, got %q", s.heading, i, name, s.items[i])
-							}
-						}
+			// The list of cipher suites, in the order sent. An item may
+			// say more after the suite's name.
+			for _, s := range sections {
+				if s.heading != pageSectionSuites {
+					continue
+				}
+				if len(s.items) != len(ci.GivenCipherSuites) {
+					t.Fatalf("section %q: want %d suites, got %q", s.heading, len(ci.GivenCipherSuites), s.items)
+				}
+				for i, name := range ci.GivenCipherSuites {
+					if s.items[i] != name && !strings.HasPrefix(s.items[i], name+" ") {
+						t.Errorf("section %q: item %d: want %q, got %q", s.heading, i, name, s.items[i])
 					}
-				})
+				}
 			}
 		})
+	}
+	// The clients above are picked so that the page is checked at each
+	// rating. One that stops getting its rating would leave a rating
+	// unchecked without failing.
+	for _, r := range []rating{okay, improvable, bad} {
+		if !rated[r] {
+			t.Errorf("no client above was rated %q", r)
+		}
 	}
 }
