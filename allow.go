@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -227,9 +228,8 @@ func effectiveDomain(str string) (string, string, error) {
 	if err == nil {
 		host = h2
 	}
-	ip := net.ParseIP(host)
-	if ip != nil {
-		return host, host, nil
+	if ip, ok := canonicalIP(host); ok {
+		return ip, ip, nil
 	}
 	if host == "localhost" {
 		return "localhost", "localhost", nil
@@ -239,6 +239,31 @@ func effectiveDomain(str string) (string, string, error) {
 		return "", "", err
 	}
 	return d, host, nil
+}
+
+// canonicalIP returns the one spelling of an IP address that the allow and
+// block lists are compared in, and false if s is not an IP address. An address
+// can be written many ways, and browsers write an IPv4-mapped IPv6 address
+// (http://[::ffff:192.0.2.1]/) as "::ffff:c000:201", so a list entry has to be
+// compared to an origin in the same form or an IPv4 entry would miss its
+// IPv6-mapped twin. An IPv4-mapped address becomes its IPv4 address and every
+// other IPv6 address takes its compressed, lower case form. Addresses with a
+// zone, like "fe80::1%eth0", are not treated as IP addresses, as before.
+func canonicalIP(s string) (string, bool) {
+	addr, err := netip.ParseAddr(s)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	return addr.Unmap().String(), true
+}
+
+// allowListKey is the form a list entry is stored in: IP addresses in their
+// canonicalIP form, and everything else as written.
+func allowListKey(entry string) string {
+	if ip, ok := canonicalIP(entry); ok {
+		return ip
+	}
+	return entry
 }
 
 func loadAllowMaps(fp string) (*allowMaps, error) {
@@ -260,13 +285,13 @@ func loadAllowMaps(fp string) (*allowMaps, error) {
 	}
 
 	for _, dom := range al.AllowTheseDomains {
-		am.AllowTheseDomains[dom] = true
+		am.AllowTheseDomains[allowListKey(dom)] = true
 	}
 	for _, dom := range al.AllowSubdomainsOn {
-		am.AllowSubdomainsOn[dom] = true
+		am.AllowSubdomainsOn[allowListKey(dom)] = true
 	}
 	for _, dom := range al.BlockedDomains {
-		am.BlockedDomains[dom] = true
+		am.BlockedDomains[allowListKey(dom)] = true
 	}
 	return am, nil
 }
