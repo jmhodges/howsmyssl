@@ -292,9 +292,6 @@ func TestStartClientStats(t *testing.T) {
 func TestClientStatsCountsRealHandshakes(t *testing.T) {
 	cs, lines := newTestClientStats(t)
 	useClientStats(t, cs)
-	origClock := ratingClock
-	t.Cleanup(func() { ratingClock = origClock })
-	ratingClock = func() time.Time { return preCutover }
 	srv := howhttptest.NewServer(statsTestMux(t))
 	defer srv.Close()
 
@@ -505,7 +502,7 @@ func TestClientStatsInventedIDsAreOther(t *testing.T) {
 		groups:            []uint16{uint16(ztls.X25519), 0xfe42, 0xfe43},
 		supportedVersions: []uint16{0x7f7f, tls.VersionTLS12},
 	})
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 	if !ci.UnknownCipherSuiteSupported {
 		t.Fatalf("want the server to have seen the made-up cipher suites: %#v", ci)
 	}

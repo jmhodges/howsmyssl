@@ -424,10 +424,6 @@ func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	handleTLSClientInfo(w, r, apiStatuses, renderJSON)
 }
 
-// ratingClock is the clock that handleTLSClientInfo rates clients by. Tests
-// swap it to check the dated rating cutovers through the real handlers.
-var ratingClock = time.Now
-
 // reportStats counts what clients offer across the reports that
 // handleTLSClientInfo builds. It is nil, and counts nothing, unless
 // -clientStatsInterval is set.
@@ -446,7 +442,7 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 		response500(w, r)
 		return
 	}
-	data := pullClientInfo(tc, ratingClock())
+	data := pullClientInfo(tc)
 	if reportStats != nil {
 		reportStats.observe(tc.ConnectionState(), data.Rating)
 	}
