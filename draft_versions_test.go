@@ -32,18 +32,6 @@ const (
 	draftVersionX25519MLKEM768 = 0x11ec
 )
 
-// draftVersionInstants are the times the tests below rate a client at: before
-// any of the dated rating changes, between the two of them, and from the
-// moment TLS 1.2 becomes Bad.
-var draftVersionInstants = []struct {
-	name string
-	now  time.Time
-}{
-	{"BeforeCutovers", preCutover},
-	{"AfterImprovableCutover", tls12ImprovableCutover},
-	{"AfterBadCutover", tls12BadCutover},
-}
-
 func TestDraftVersionAtTLS12IsRatedAsTLS12(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -57,9 +45,8 @@ func TestDraftVersionAtTLS12IsRatedAsTLS12(t *testing.T) {
 		{"Draft28Last", []uint16{tls.VersionTLS12, draftVersionTLS13Draft28}},
 		{"OldestAndNewestDraft", []uint16{versionTLS13Draft33, versionTLS13Draft18, tls.VersionTLS12, tls.VersionTLS11}},
 	}
-	// The client lists a post-quantum group, so after the cutovers its TLS
-	// version is the only thing that can make it Bad.
-	wantRatings := []rating{okay, improvable, bad}
+	// The client lists a post-quantum group and an ECDHE suite, so its TLS
+	// version is the only thing that makes it Bad.
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := connectZtls(t, &ztls.Config{
@@ -72,37 +59,34 @@ func TestDraftVersionAtTLS12IsRatedAsTLS12(t *testing.T) {
 			if got := c.ConnectionState().Version; got != tls.VersionTLS12 {
 				t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS12, got)
 			}
-			for i, inst := range draftVersionInstants {
-				ci := pullClientInfo(c, inst.now)
-				if ci.TLSVersion != "TLS 1.2" {
-					t.Errorf("%s, TLSVersion: want TLS 1.2, got %s", inst.name, ci.TLSVersion)
-				}
-				if !ci.PostQuantumKeyAgreement {
-					t.Errorf("%s, PostQuantumKeyAgreement: want true, got false", inst.name)
-				}
-				if ci.Rating != wantRatings[i] {
-					t.Errorf("%s, Rating: want %s, got %s", inst.name, wantRatings[i], ci.Rating)
-				}
+			ci := pullClientInfo(c)
+			if ci.TLSVersion != "TLS 1.2" {
+				t.Errorf("TLSVersion: want TLS 1.2, got %s", ci.TLSVersion)
+			}
+			wantPostQuantum(t, ci)
+			if !ci.EphemeralKeysSupported || ci.TLSCompressionSupported || ci.UnknownCipherSuiteSupported || ci.BEASTVuln || len(ci.InsecureCipherSuites) != 0 {
+				t.Fatalf("want nothing but the TLS version that rates below okay, got %#v", ci)
+			}
+			if ci.Rating != bad {
+				t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
 			}
 		})
 	}
 }
 
 // Go's own client finishes a TLS 1.3 handshake and offers a post-quantum key
-// share, so none of the dated rating changes touch it.
+// share, so it stays TLS 1.3 and okay.
 func TestDraftVersionRealTLS13KeepsItsRating(t *testing.T) {
 	c := connect(t, &tls.Config{MinVersion: tls.VersionTLS13})
 	if got := c.ConnectionState().Version; got != tls.VersionTLS13 {
 		t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS13, got)
 	}
-	for _, inst := range draftVersionInstants {
-		ci := pullClientInfo(c, inst.now)
-		if ci.TLSVersion != "TLS 1.3" {
-			t.Errorf("%s, TLSVersion: want TLS 1.3, got %s", inst.name, ci.TLSVersion)
-		}
-		if ci.Rating != okay {
-			t.Errorf("%s, Rating: want %s, got %s", inst.name, okay, ci.Rating)
-		}
+	ci := pullClientInfo(c)
+	if ci.TLSVersion != "TLS 1.3" {
+		t.Errorf("TLSVersion: want TLS 1.3, got %s", ci.TLSVersion)
+	}
+	if ci.Rating != okay {
+		t.Errorf("Rating: want %s, got %s", okay, ci.Rating)
 	}
 }
 
@@ -117,24 +101,31 @@ func TestDraftVersionBesideTLS13ChangesNothing(t *testing.T) {
 		{"DraftFirst", []uint16{draftVersionTLS13Draft28, tls.VersionTLS13, tls.VersionTLS12}},
 		{"DraftLast", []uint16{tls.VersionTLS13, tls.VersionTLS12, draftVersionTLS13Draft28}},
 	}
-	// This client offers x25519 alone, so it turns Improvable and then Bad
-	// for having no post-quantum key agreement, with or without a draft.
-	wantRatings := []rating{okay, improvable, bad}
+	// This client offers x25519 alone, so it is Bad for having no
+	// post-quantum key agreement, with or without a draft.
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := connectDraftVersionTLS13(t, tc.versions)
-			for i, inst := range draftVersionInstants {
-				want := pullClientInfo(plain, inst.now)
-				got := pullClientInfo(c, inst.now)
-				if got.TLSVersion != "TLS 1.3" {
-					t.Errorf("%s, TLSVersion: want TLS 1.3, got %s", inst.name, got.TLSVersion)
-				}
-				if got.Rating != wantRatings[i] {
-					t.Errorf("%s, Rating: want %s, got %s", inst.name, wantRatings[i], got.Rating)
-				}
-				if diff := cmp.Diff(want, got); diff != "" {
-					t.Errorf("%s, report with a draft version listed differs from the one without (-without +with):\n%s", inst.name, diff)
-				}
+			want := pullClientInfo(plain)
+			got := pullClientInfo(c)
+			if got.TLSVersion != "TLS 1.3" {
+				t.Errorf("TLSVersion: want TLS 1.3, got %s", got.TLSVersion)
+			}
+			if got.Rating != bad {
+				t.Errorf("Rating: want %s, got %s", bad, got.Rating)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("report with a draft version listed differs from the one without (-without +with):\n%s", diff)
+			}
+
+			// Had it listed a post-quantum group as well, the same
+			// handshake would be okay: the draft costs a real TLS 1.3
+			// client nothing.
+			st := c.ConnectionState()
+			st.SupportedCurves = []tls.CurveID{draftVersionX25519MLKEM768, tls.X25519}
+			withGroup := clientInfoFromState(st)
+			if withGroup.TLSVersion != "TLS 1.3" || withGroup.Rating != okay {
+				t.Errorf("with a post-quantum group listed: want TLS 1.3 and %s, got %s and %s", okay, withGroup.TLSVersion, withGroup.Rating)
 			}
 		})
 	}
