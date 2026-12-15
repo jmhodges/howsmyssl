@@ -265,6 +265,17 @@ if config.SignatureAlgorithms != nil {
 }
 ```
 
+### B6. Pick HTTP/1.1 where HTTP/2 would refuse (`handshake_server.go`)
+
+HTTP/2 needs TLS 1.2 or later and a suite RFC 9113 allows, and the HTTP/2
+server refuses any other connection before its first request. So that a
+client on older TLS or a weaker suite still gets an answer, the server picks
+`http/1.1` in place of `h2` when the client offered both. Add
+`serverHandshakeState.avoidUnfitH2`, which does that when the version is below
+TLS 1.2 or the suite isn't ECDHE with an AEAD, and call it in `handshake()`
+once the suite is known: before `doResumeHandshake` and after
+`pickCipherSuite`. TLS 1.3 needs nothing: every TLS 1.3 suite suits HTTP/2.
+
 ---
 
 ## Step-by-step procedure for the next version
@@ -299,10 +310,10 @@ forks coexist between PRs; nothing imports the new package until PR 2 lands.
 
 ### PR 2 — apply the feature edits and switch consumers (Bucket B)
 
-1. Re-apply the feature edits **B1–B5** to the new package. The fastest way
+1. Re-apply the feature edits **B1–B6** to the new package. The fastest way
    to find the anchor points is `grep -rn "Added for howsmyssl's use"
    tls<old>/` in the *previous* fork and port each hunk. Every Bucket B hunk
-   carries that marker — nine of them — so if the count drops, an edit was
+   carries that marker — twelve of them — so if the count drops, an edit was
    lost.
 2. Update the consumers. Don't rely on a fixed file list — grep the repo for
    the old package name (`grep -rn "tls<old>\|TLS<old>" --include="*.go" .`,
