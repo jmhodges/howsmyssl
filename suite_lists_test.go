@@ -52,7 +52,7 @@ func TestExport1024SuitesReport(t *testing.T) {
 		ForceSuites: true,
 	}
 	c := connectZtls(t, clientConf)
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 
 	want := map[string][]string{
 		"TLS_RSA_WITH_RC4_128_SHA":                {rc4Reason},
