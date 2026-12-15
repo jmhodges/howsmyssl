@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -55,14 +61,14 @@ func TestRepeatedSuitesListEachReasonOnce(t *testing.T) {
 func TestClientInfoBuiltOncePerConn(t *testing.T) {
 	var mu sync.Mutex
 	infosByAddr := make(map[string]map[*clientInfo]bool)
-	render := func(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
+	render := func(r *http.Request, rep *connReport) ([]byte, int, string, error) {
 		mu.Lock()
 		if infosByAddr[r.RemoteAddr] == nil {
 			infosByAddr[r.RemoteAddr] = make(map[*clientInfo]bool)
 		}
-		infosByAddr[r.RemoteAddr][data] = true
+		infosByAddr[r.RemoteAddr][rep.info] = true
 		mu.Unlock()
-		return allowedRenderJSON(r, data)
+		return allowedRenderJSON(r, rep)
 	}
 	srv := howhttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleTLSClientInfo(w, r, apiStatuses, render)
@@ -141,6 +147,213 @@ func TestClientInfoBuiltOncePerConn(t *testing.T) {
 			t.Errorf("clientInfos across 2 conns: want 2, got %d", len(all))
 		}
 	})
+}
+
+// TestBodiesRenderedOncePerConn checks that every request on one HTTP/2
+// connection is served the page and the JSON rendered once for that
+// connection, that a JSONP callback is wrapped around the shared JSON per
+// request, and that separate connections don't share bodies.
+func TestBodiesRenderedOncePerConn(t *testing.T) {
+	index = loadIndex()
+
+	type connBodies struct {
+		rep  *connReport
+		html map[*byte]bool
+		json map[*byte]bool
+	}
+	var mu sync.Mutex
+	byAddr := make(map[string]*connBodies)
+	record := func(r *http.Request, rep *connReport, kind string, b []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		cb := byAddr[r.RemoteAddr]
+		if cb == nil {
+			cb = &connBodies{rep: rep, html: make(map[*byte]bool), json: make(map[*byte]bool)}
+			byAddr[r.RemoteAddr] = cb
+		}
+		switch kind {
+		case "html":
+			cb.html[unsafe.SliceData(b)] = true
+		case "json":
+			cb.json[unsafe.SliceData(b)] = true
+		}
+	}
+	srv := howhttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var render func(*http.Request, *connReport) ([]byte, int, string, error)
+		switch r.URL.Path {
+		case "/":
+			render = func(r *http.Request, rep *connReport) ([]byte, int, string, error) {
+				b, status, ct, err := renderHTML(r, rep)
+				record(r, rep, "html", b)
+				return b, status, ct, err
+			}
+		default:
+			render = func(r *http.Request, rep *connReport) ([]byte, int, string, error) {
+				b, status, ct, err := allowedRenderJSON(r, rep)
+				if r.FormValue("callback") == "" {
+					record(r, rep, "json", b)
+				} else {
+					record(r, rep, "jsonp", b)
+				}
+				return b, status, ct, err
+			}
+		}
+		handleTLSClientInfo(w, r, apiStatuses, render)
+	}))
+	t.Cleanup(srv.Close)
+
+	type result struct {
+		path string
+		body []byte
+	}
+	get := func(t *testing.T, c *http.Client, wantProto int, path string) result {
+		t.Helper()
+		resp, err := c.Get(srv.URL + path)
+		if err != nil {
+			t.Errorf("%s: %s", path, err)
+			return result{path: path}
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Errorf("%s: reading body: %s", path, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s: status: want 200, got %d", path, resp.StatusCode)
+		}
+		if resp.ProtoMajor != wantProto {
+			t.Errorf("%s: ProtoMajor: want %d, got %d", path, wantProto, resp.ProtoMajor)
+		}
+		return result{path: path, body: body}
+	}
+	// checkBodies checks each response against the page and JSON rendered
+	// directly from its connection's clientInfo.
+	checkBodies := func(t *testing.T, cb *connBodies, results []result) {
+		t.Helper()
+		page := new(bytes.Buffer)
+		if err := index.Execute(page, cb.rep.info); err != nil {
+			t.Fatal(err)
+		}
+		js, err := json.Marshal(cb.rep.info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, res := range results {
+			var want []byte
+			switch {
+			case res.path == "/":
+				want = page.Bytes()
+			case strings.Contains(res.path, "callback="):
+				cbName := strings.SplitN(res.path, "callback=", 2)[1]
+				want = fmt.Appendf(nil, "%s(%s);", cbName, js)
+			default:
+				want = js
+			}
+			if !bytes.Equal(res.body, want) {
+				t.Errorf("%s: body differs from a direct render (got %d bytes, want %d)", res.path, len(res.body), len(want))
+			}
+		}
+	}
+
+	t.Run("HTTP2", func(t *testing.T) {
+		mu.Lock()
+		clear(byAddr)
+		mu.Unlock()
+		c := srv.Client()
+		// The first request opens the connection, and the rest reuse it, at
+		// the same time.
+		results := []result{get(t, c, 2, "/")}
+		paths := []string{"/"}
+		for i := range 10 {
+			paths = append(paths, "/", "/a/check", "/a/check?callback=cb"+strconv.Itoa(i))
+		}
+		var wg sync.WaitGroup
+		var rmu sync.Mutex
+		for _, p := range paths {
+			wg.Go(func() {
+				res := get(t, c, 2, p)
+				rmu.Lock()
+				results = append(results, res)
+				rmu.Unlock()
+			})
+		}
+		wg.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(byAddr) != 1 {
+			t.Fatalf("connections: want 1, got %d", len(byAddr))
+		}
+		for addr, cb := range byAddr {
+			if len(cb.html) != 1 {
+				t.Errorf("conn %s: pages rendered: want 1, got %d", addr, len(cb.html))
+			}
+			if len(cb.json) != 1 {
+				t.Errorf("conn %s: JSON bodies rendered: want 1, got %d", addr, len(cb.json))
+			}
+			checkBodies(t, cb, results)
+		}
+	})
+
+	t.Run("HTTP11", func(t *testing.T) {
+		mu.Lock()
+		clear(byAddr)
+		mu.Unlock()
+		tlsConf := srv.ClientTLSConfig()
+		tlsConf.NextProtos = []string{"http/1.1"}
+		c := &http.Client{
+			Transport: &http.Transport{TLSClientConfig: tlsConf, DisableKeepAlives: true},
+		}
+		get(t, c, 1, "/")
+		get(t, c, 1, "/")
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(byAddr) != 2 {
+			t.Fatalf("connections: want 2, got %d", len(byAddr))
+		}
+		all := make(map[*byte]bool)
+		for _, cb := range byAddr {
+			for p := range cb.html {
+				all[p] = true
+			}
+		}
+		if len(all) != 2 {
+			t.Errorf("pages across 2 conns: want 2, got %d", len(all))
+		}
+	})
+}
+
+// TestJSONPLeavesSharedJSONAlone checks that wrapping a JSONP callback around
+// the connection's JSON doesn't change the JSON that later requests get.
+func TestJSONPLeavesSharedJSONAlone(t *testing.T) {
+	c := connectZtls(t, &ztls.Config{MaxVersion: ztls.VersionTLS12})
+	rep := newConnReport(pullClientInfo(c))
+	want, err := json.Marshal(rep.info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cb := range []string{"a", "bb", "ccc"} {
+		r := httptest.NewRequest("GET", "/a/check?callback="+cb, nil)
+		b, status, ct, err := allowedRenderJSON(r, rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status != http.StatusOK || ct != "application/javascript" {
+			t.Errorf("callback %s: got status %d and content type %q", cb, status, ct)
+		}
+		if wantB := fmt.Appendf(nil, "%s(%s);", cb, want); !bytes.Equal(b, wantB) {
+			t.Errorf("callback %s: body: want %q, got %q", cb, wantB, b)
+		}
+	}
+	r := httptest.NewRequest("GET", "/a/check", nil)
+	b, _, ct, err := allowedRenderJSON(r, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ct != "application/json" || !bytes.Equal(b, want) {
+		t.Errorf("JSON after JSONP requests: want %q (application/json), got %q (%s)", want, b, ct)
+	}
 }
 
 // TestClientInfoSameEachTimeBuilt checks that building a connection's client

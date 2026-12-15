@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"embed"
-	"encoding/json"
 	"errors"
 	"expvar"
 	"flag"
@@ -339,16 +337,15 @@ func plaintextMux(redirectHost string, requestLogger *slog.Logger) http.Handler 
 
 const htmlContentType = "text/html;charset=utf-8"
 
-func renderHTML(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
-	b := new(bytes.Buffer)
-	err := index.Execute(b, data)
+func renderHTML(r *http.Request, rep *connReport) ([]byte, int, string, error) {
+	b, err := rep.html()
 	if err != nil {
 		return nil, 0, "", err
 	}
-	return b.Bytes(), http.StatusOK, htmlContentType, nil
+	return b, http.StatusOK, htmlContentType, nil
 }
 
-func disallowedRenderJSON(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
+func disallowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string, error) {
 	callback := r.FormValue("callback")
 	sanitizedCallback := nonAlphaNumeric.ReplaceAll([]byte(callback), []byte(""))
 
@@ -361,11 +358,11 @@ func disallowedRenderJSON(r *http.Request, data *clientInfo) ([]byte, int, strin
 	return disallowedOriginBody, http.StatusBadRequest, "application/json", nil
 }
 
-func allowedRenderJSON(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
+func allowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string, error) {
 	callback := r.FormValue("callback")
 	sanitizedCallback := nonAlphaNumeric.ReplaceAll([]byte(callback), []byte(""))
 
-	marshalled, err := json.Marshal(data)
+	marshalled, err := rep.json()
 	if err != nil {
 		return nil, 0, htmlContentType, err
 	}
@@ -429,7 +426,7 @@ func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // -clientStatsInterval is set.
 var reportStats *clientStats
 
-func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *clientInfo) ([]byte, int, string, error)) {
+func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *connReport) ([]byte, int, string, error)) {
 	// Instead of using w.(http.Hijacker).Hijack to pull the underlying
 	// connection, we grab the one we smuggled into the context for this
 	// request. We do this smuggling instead of using http.Hijcker.Hijack to
@@ -442,11 +439,11 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 		response500(w, r)
 		return
 	}
-	data := connClientInfo(r, tc)
+	rep := connReportFor(r, tc)
 	if reportStats != nil {
-		reportStats.observe(tc.ConnectionState(), data.Rating)
+		reportStats.observe(tc.ConnectionState(), rep.info.Rating)
 	}
-	bs, status, contentType, err := render(r, data)
+	bs, status, contentType, err := render(r, rep)
 	if err != nil {
 		log.Printf("handleTLSClientInfo: unable to execute render: %s\n", err)
 		response500(w, r)
