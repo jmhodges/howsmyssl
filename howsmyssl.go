@@ -442,7 +442,7 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 		response500(w, r)
 		return
 	}
-	data := pullClientInfo(tc)
+	data := connClientInfo(r, tc)
 	if reportStats != nil {
 		reportStats.observe(tc.ConnectionState(), data.Rating)
 	}
