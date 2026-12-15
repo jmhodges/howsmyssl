@@ -35,7 +35,7 @@ func TestOpenSSLGOSTSuites(t *testing.T) {
 			// doesn't implement. TLS 1.3 and the post-quantum group leave
 			// the rating to the suite.
 			clientConf := &ztls.Config{
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}

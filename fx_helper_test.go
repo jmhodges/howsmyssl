@@ -1,26 +1,29 @@
 package main
 
-import ztls "github.com/zmap/zcrypto/tls"
+import (
+	"encoding/binary"
 
-// fxTLS12PQConfig is a TLS 1.2 max client that offers X25519MLKEM768 and
-// X25519.
+	ztls "github.com/zmap/zcrypto/tls"
+)
+
+// fxOldTLSPQConfig is a client whose highest version is TLS 1.2 or older and
+// that offers the groups X25519MLKEM768 and X25519. It supports the given
+// versions, highest first, and offers the given cipher suites.
 //
 // zcrypto drops the ML-KEM groups from CurvePreferences when the client's
-// highest version is TLS 1.2, so we spell the ClientHello out with a
+// highest version is TLS 1.2 or older, so we spell the ClientHello out with a
 // ClientFingerprintConfiguration, which puts the groups on the wire exactly as
-// given. That code path in zcrypto panics when a ClientSessionCache is in use
-// (connectZtls sets one) and the hello has no supported_versions extension, so
-// session tickets are off for this client.
-func fxTLS12PQConfig() *ztls.Config {
+// given. The hello also carries the supported_versions and empty
+// session_ticket extensions that zcrypto sends by itself. Without
+// supported_versions, zcrypto panics when a ClientSessionCache is set, as
+// connectZtls does: it reads the first of the hello's supported versions.
+func fxOldTLSPQConfig(versions []uint16, suites ...uint16) *ztls.Config {
 	return &ztls.Config{
-		MaxVersion:             ztls.VersionTLS12,
-		SessionTicketsDisabled: true,
+		MinVersion: versions[len(versions)-1],
+		MaxVersion: versions[0],
 		ClientFingerprintConfiguration: &ztls.ClientFingerprintConfiguration{
-			HandshakeVersion: ztls.VersionTLS12,
-			CipherSuites: []uint16{
-				ztls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			},
+			HandshakeVersion:   versions[0],
+			CipherSuites:       suites,
 			CompressionMethods: []uint8{0},
 			Extensions: []ztls.ClientExtension{
 				&ztls.SNIExtension{Autopopulate: true},
@@ -32,7 +35,31 @@ func fxTLS12PQConfig() *ztls.Config {
 					uint16(ztls.PKCS1WithSHA256),
 				}},
 				&ztls.SecureRenegotiationExtension{},
+				&ztls.SessionTicketExtension{},
+				&fxSupportedVersionsExtension{versions: versions},
 			},
 		},
 	}
 }
+
+// fxSupportedVersionsExtension is the supported_versions extension of a
+// ClientHello (RFC 8446, Section 4.2.1), which zcrypto has no
+// ClientExtension for.
+type fxSupportedVersionsExtension struct {
+	versions []uint16
+}
+
+func (e *fxSupportedVersionsExtension) Marshal() []byte {
+	const extensionSupportedVersions = 43
+	b := binary.BigEndian.AppendUint16(nil, extensionSupportedVersions)
+	b = binary.BigEndian.AppendUint16(b, uint16(1+2*len(e.versions)))
+	b = append(b, uint8(2*len(e.versions)))
+	for _, v := range e.versions {
+		b = binary.BigEndian.AppendUint16(b, v)
+	}
+	return b
+}
+
+func (e *fxSupportedVersionsExtension) CheckImplemented() error { return nil }
+
+func (e *fxSupportedVersionsExtension) WriteToConfig(*ztls.Config) error { return nil }
