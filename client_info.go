@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	tls "github.com/jmhodges/howsmyssl/tls1274"
 )
@@ -15,16 +14,6 @@ const (
 	okay       rating = "Probably Okay"
 	improvable rating = "Improvable"
 	bad        rating = "Bad"
-)
-
-// Rating cutovers. 10:00 America/Los_Angeles on the given dates, encoded
-// as UTC instants so we don't depend on time/tzdata. June 14 falls in
-// PDT (UTC-7); December 14 falls in PST (UTC-8).
-var (
-	tls12ImprovableCutover = time.Date(2026, 6, 14, 17, 0, 0, 0, time.UTC)
-	tls12BadCutover        = time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
-	noPQImprovableCutover  = time.Date(2026, 6, 14, 17, 0, 0, 0, time.UTC)
-	noPQBadCutover         = time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
 )
 
 type clientInfo struct {
@@ -41,10 +30,6 @@ type clientInfo struct {
 	InsecureCipherSuites           map[string][]string `json:"insecure_cipher_suites"`
 	TLSVersion                     string              `json:"tls_version"`
 	Rating                         rating              `json:"rating"`
-	TLS12ImprovableCutoverPassed   bool                `json:"-"`
-	TLS12BadCutoverPassed          bool                `json:"-"`
-	NoPQImprovableCutoverPassed    bool                `json:"-"`
-	NoPQBadCutoverPassed           bool                `json:"-"`
 }
 
 const (
@@ -86,10 +71,15 @@ var actualSupportedVersions = map[uint16]string{
 	versionTLS13Draft33: "TLS 1.3",
 }
 
-func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
+func pullClientInfo(c *tls.Conn) *clientInfo {
+	return clientInfoFromState(c.ConnectionState())
+}
+
+// clientInfoFromState is pullClientInfo without the connection, so that tests
+// can describe ClientHellos that none of our test clients will send.
+func clientInfoFromState(st tls.ConnectionState) *clientInfo {
 	d := &clientInfo{InsecureCipherSuites: make(map[string][]string)}
 
-	st := c.ConnectionState()
 	if !st.HandshakeComplete {
 		panic("given a TLS conn that has not completed its handshake")
 	}
@@ -142,7 +132,8 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 	// TLS 1.3 cipher suite names carry no key exchange, so the "DHE_" check
 	// above never matches them. Every TLS 1.3 handshake a client can get
 	// from a server it has no pre-shared key with is (EC)DHE.
-	if offersTLS13Handshake(st.ClientCipherSuites, st.SupportedVersions) {
+	offersTLS13 := offersTLS13Handshake(st.ClientCipherSuites, st.SupportedVersions)
+	if offersTLS13 {
 		d.EphemeralKeysSupported = true
 	}
 	d.PostQuantumKeyAgreement = false
@@ -162,6 +153,14 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 	d.GivenSignatureAlgorithms = renderSignatureSchemes(st.SupportedSignatureAlgorithms)
 
 	d.SessionTicketsSupported = st.SessionTicketsSupported
+	// TLS 1.3 replaced the session_ticket extension with
+	// psk_key_exchange_modes (RFC 8446, Section 4.2.9): a TLS 1.3 client lists
+	// there the ways it will resume from a ticket, and needn't send
+	// session_ticket at all. The modes mean nothing to a client that can't
+	// get a TLS 1.3 handshake.
+	if offersTLS13 && (slices.Contains(st.PSKModes, pskModeKE) || slices.Contains(st.PSKModes, pskModeDHEKE)) {
+		d.SessionTicketsSupported = true
+	}
 
 	for _, cm := range st.CompressionMethods {
 		if cm != 0x0 {
@@ -185,27 +184,20 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 		d.TLSVersion = "an unknown version of SSL/TLS"
 	}
 
-	d.TLS12ImprovableCutoverPassed = !now.Before(tls12ImprovableCutover)
-	d.TLS12BadCutoverPassed = !now.Before(tls12BadCutover)
-	d.NoPQImprovableCutoverPassed = !now.Before(noPQImprovableCutover)
-	d.NoPQBadCutoverPassed = !now.Before(noPQBadCutover)
-
 	d.Rating = okay
 
-	if !d.EphemeralKeysSupported ||
-		vers == tls.VersionTLS11 ||
-		(vers <= tls.VersionTLS12 && d.TLS12ImprovableCutoverPassed) ||
-		(!d.PostQuantumKeyAgreement && d.NoPQImprovableCutoverPassed) {
+	if !d.EphemeralKeysSupported {
 		d.Rating = improvable
 	}
 
+	// Until December 14th, 2026, TLS 1.2, TLS 1.1 and clients without
+	// post-quantum key agreement were not yet Bad for that alone.
 	if d.TLSCompressionSupported ||
 		d.UnknownCipherSuiteSupported ||
 		d.BEASTVuln ||
 		len(d.InsecureCipherSuites) != 0 ||
-		vers <= tls.VersionTLS10 ||
-		(vers <= tls.VersionTLS12 && d.TLS12BadCutoverPassed) ||
-		(!d.PostQuantumKeyAgreement && d.NoPQBadCutoverPassed) {
+		vers <= tls.VersionTLS12 ||
+		!d.PostQuantumKeyAgreement {
 		d.Rating = bad
 	}
 
@@ -223,6 +215,13 @@ func offersTLS13Handshake(suites, versions []uint16) bool {
 	}
 	return slices.ContainsFunc(suites, func(ci uint16) bool { return tls13Suites[ci] })
 }
+
+// The PskKeyExchangeMode values of RFC 8446, Section 4.2.9. Any other value,
+// RFC 8701's GREASE ones included, is no way to use a session ticket.
+const (
+	pskModeKE    uint8 = 0 // psk_ke
+	pskModeDHEKE uint8 = 1 // psk_dhe_ke
+)
 
 // renderSignatureSchemes maps TLS SignatureScheme codepoints to their IANA
 // registry names, falling back to a hex string for unknown values. It always

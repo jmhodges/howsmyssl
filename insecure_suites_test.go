@@ -86,14 +86,16 @@ func TestOpenSSLGOSTSuites(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// ForceSuites makes the zcrypto/tls client offer a suite it
-			// doesn't implement. The server picks the first one.
+			// doesn't implement. TLS 1.3 and the post-quantum group leave
+			// the rating to the suite.
 			clientConf := &ztls.Config{
-				MaxVersion:   ztls.VersionTLS12,
-				CipherSuites: []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
-				ForceSuites:  true,
+				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				ForceSuites:      true,
+				CurvePreferences: postQuantumTestGroups(),
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
+			wantTLS13WithPostQuantum(t, ci)
 
 			if !slices.Contains(ci.GivenCipherSuites, tc.name) {
 				t.Errorf("given cipher suites: want %s among them, got %v", tc.name, ci.GivenCipherSuites)
