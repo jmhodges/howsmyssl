@@ -70,7 +70,7 @@ func TestOpenJDKSignatureAlgorithmsAreNamed(t *testing.T) {
 		},
 	}
 	c := connect(t, clientConf)
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 	t.Logf("%#v", ci)
 
 	want := []string{
