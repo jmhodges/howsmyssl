@@ -441,49 +441,114 @@ func TestPageSectionTexts(t *testing.T) {
 // fields call for, and the rating at the top is the worst label below it. The
 // session ticket label is left out of "worst", since the rating doesn't count
 // it.
+//
+// Each client is picked to put the page in one state, and says which: the
+// ratings it may get and the phrases its page must show. A client that
+// stopped reaching its state would leave that state unchecked, so it fails
+// here instead.
 func TestPageSectionLabelsMatchRating(t *testing.T) {
 	tmpl := loadIndex()
 
 	clients := []struct {
-		name    string
+		name string
+		// ratings are the ratings the client may get.
+		ratings []rating
+		// phrases are those of pageSectionPhrases that the client is
+		// picked to show.
+		phrases []string
 		connect func(t *testing.T) *tls.Conn
 	}{
-		{"GoDefault", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{})
-		}},
-		{"TLS13NoPostQuantum", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}})
-		}},
-		{"TLS12NoPostQuantum", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}})
-		}},
-		{"TLS12PostQuantum", func(t *testing.T) *tls.Conn {
-			return connectZtls(t, &ztls.Config{MaxVersion: ztls.VersionTLS12, CurvePreferences: postQuantumTestGroups()})
-		}},
-		{"TLS12NoEphemeralKeys", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256}})
-		}},
-		// The one client whose rating is Improvable: it lists a draft of
-		// TLS 1.3 and a post-quantum group, and only a static RSA suite.
-		// The server finishes TLS 1.2 with it, and the report goes by the
-		// draft.
-		{"DraftTLS13NoEphemeralKeys", func(t *testing.T) *tls.Conn {
-			return connectBranchHello(t, branchHello{
-				suites:            []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
-				compression:       []uint8{0},
-				supportedVersions: []uint16{versionTLS13Draft28, tls.VersionTLS12},
-				groups:            []uint16{0x11ec, uint16(ztls.X25519)},
-			})
-		}},
-		{"TLS12RC4", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA}})
-		}},
-		{"TLS11", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{MinVersion: tls.VersionTLS11, MaxVersion: tls.VersionTLS11, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}})
-		}},
-		{"TLS10", func(t *testing.T) *tls.Conn {
-			return connect(t, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS10, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}})
-		}},
+		{
+			name:    "GoDefault",
+			ratings: []rating{okay},
+			phrases: []string{pageVersionTLS13, pagePostQuantumYes, pageEphemeralYes},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{})
+			},
+		},
+		{
+			name:    "TLS13NoPostQuantum",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionTLS13, pagePostQuantumNo},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}})
+			},
+		},
+		{
+			name:    "TLS12NoPostQuantum",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionTLS12, pagePostQuantumNo},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}})
+			},
+		},
+		// Its hello is written by hand: a TLS client may leave the
+		// post-quantum groups out of a hello whose highest version is
+		// TLS 1.2.
+		{
+			name:    "TLS12PostQuantum",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionTLS12, pagePostQuantumYes, pageEphemeralYes},
+			connect: func(t *testing.T) *tls.Conn {
+				return connectBranchHello(t, branchHello{
+					suites:      []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+					compression: []uint8{0},
+					groups:      []uint16{0x11ec, uint16(ztls.X25519)},
+				})
+			},
+		},
+		{
+			name:    "TLS12NoEphemeralKeys",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionTLS12, pageEphemeralNo},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256}})
+			},
+		},
+		// A hand-built client that lists a draft of TLS 1.3 and a
+		// post-quantum group, and only a static RSA suite. The server
+		// finishes TLS 1.2 with it. While the report goes by the listed
+		// draft, it is the one client here that is rated Improvable; a
+		// report that goes by the finished handshake rates it Bad. Either
+		// is taken, and neither version phrase is asked for: the rating
+		// must still be the worst label on its page.
+		{
+			name:    "DraftTLS13NoEphemeralKeys",
+			ratings: []rating{improvable, bad},
+			phrases: []string{pagePostQuantumYes, pageEphemeralNo},
+			connect: func(t *testing.T) *tls.Conn {
+				return connectBranchHello(t, branchHello{
+					suites:            []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
+					compression:       []uint8{0},
+					supportedVersions: []uint16{versionTLS13Draft28, tls.VersionTLS12},
+					groups:            []uint16{0x11ec, uint16(ztls.X25519)},
+				})
+			},
+		},
+		{
+			name:    "TLS12RC4",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionTLS12, pageInsecureYes},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA}})
+			},
+		},
+		{
+			name:    "TLS11",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionTLS11},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{MinVersion: tls.VersionTLS11, MaxVersion: tls.VersionTLS11, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}})
+			},
+		},
+		{
+			name:    "TLS10",
+			ratings: []rating{bad},
+			phrases: []string{pageVersionOld, pageBEASTProbablyOpen},
+			connect: func(t *testing.T) *tls.Conn {
+				return connect(t, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS10, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}})
+			},
+		},
 	}
 
 	worse := map[string]int{
@@ -491,14 +556,20 @@ func TestPageSectionLabelsMatchRating(t *testing.T) {
 		string(ratingSpan(improvable)): 1,
 		string(ratingSpan(bad)):        2,
 	}
-	rated := map[rating]bool{}
 	for _, client := range clients {
 		t.Run(client.name, func(t *testing.T) {
 			ci := pullClientInfo(client.connect(t))
-			rated[ci.Rating] = true
+			if !slices.Contains(client.ratings, ci.Rating) {
+				t.Errorf("the client is rated %q, want one of %q", ci.Rating, client.ratings)
+			}
 			page, sections := pageSections(t, tmpl, ci)
 			for _, e := range checkPageSections(ci, page, sections) {
 				t.Error(e)
+			}
+			for _, p := range client.phrases {
+				if !slices.ContainsFunc(sections, func(s pageSection) bool { return strings.Contains(s.text, p) }) {
+					t.Errorf("no section says %q, which this client is picked to show", p)
+				}
 			}
 
 			worst := string(ratingSpan(okay))
@@ -532,13 +603,5 @@ func TestPageSectionLabelsMatchRating(t *testing.T) {
 				}
 			}
 		})
-	}
-	// The clients above are picked so that the page is checked at each
-	// rating. One that stops getting its rating would leave a rating
-	// unchecked without failing.
-	for _, r := range []rating{okay, improvable, bad} {
-		if !rated[r] {
-			t.Errorf("no client above was rated %q", r)
-		}
 	}
 }
