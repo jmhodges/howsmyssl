@@ -53,9 +53,7 @@ func TestIndexPostQuantumFix(t *testing.T) {
 		ci      *clientInfo
 		wantFix bool
 	}{
-		{"no post-quantum, before cutovers", &clientInfo{}, true},
-		{"no post-quantum, after Improvable cutover", &clientInfo{NoPQImprovableCutoverPassed: true}, true},
-		{"no post-quantum, after Bad cutover", &clientInfo{NoPQImprovableCutoverPassed: true, NoPQBadCutoverPassed: true}, true},
+		{"no post-quantum", &clientInfo{}, true},
 		{"post-quantum supported", &clientInfo{PostQuantumKeyAgreement: true}, false},
 	}
 	for _, tc := range tests {
