@@ -18,6 +18,7 @@ import (
 	"github.com/jmhodges/howsmyssl/tls1274/internal/fips140tls"
 	"hash"
 	"io"
+	"slices"
 	"time"
 )
 
@@ -88,6 +89,8 @@ func (hs *serverHandshakeState) handshake() error {
 	}
 	if hs.sessionState != nil {
 		// The client has included a session ticket and so we do an abbreviated handshake.
+		// Added for howsmyssl's use
+		hs.avoidUnfitH2()
 		if err := hs.doResumeHandshake(); err != nil {
 			return err
 		}
@@ -113,6 +116,8 @@ func (hs *serverHandshakeState) handshake() error {
 		if err := hs.pickCipherSuite(); err != nil {
 			return err
 		}
+		// Added for howsmyssl's use
+		hs.avoidUnfitH2()
 		if err := hs.doFullHandshake(); err != nil {
 			return err
 		}
@@ -338,6 +343,28 @@ func (hs *serverHandshakeState) processClientHello() error {
 	}
 
 	return nil
+}
+
+// Added for howsmyssl's use
+//
+// avoidUnfitH2 picks http/1.1 in place of h2 for a connection that HTTP/2
+// can't use: one below TLS 1.2, or with a suite that RFC 9113, Section 9.2.2
+// prohibits (any but ephemeral key exchange with an AEAD). The HTTP/2 server
+// refuses such a connection before any request, so a client that offered
+// http/1.1 too would get no answer at all, and the clients on older TLS are
+// the ones this site is for. A client that offered h2 alone keeps it.
+func (hs *serverHandshakeState) avoidUnfitH2() {
+	c := hs.c
+	if hs.hello.alpnProtocol != "h2" {
+		return
+	}
+	if c.vers >= VersionTLS12 && hs.suite.flags&suiteECDHE != 0 && hs.suite.aead != nil {
+		return
+	}
+	if slices.Contains(hs.clientHello.alpnProtocols, "http/1.1") && slices.Contains(c.config.NextProtos, "http/1.1") {
+		hs.hello.alpnProtocol = "http/1.1"
+		c.clientProtocol = "http/1.1"
+	}
 }
 
 // negotiateALPN picks a shared ALPN protocol that both sides support in server
