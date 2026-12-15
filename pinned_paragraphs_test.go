@@ -17,10 +17,6 @@ import (
 // and the sections. page_sections_test.go pins short phrases and the labels;
 // these pin the words around them, so a changed, dropped, moved or swapped
 // sentence or link fails here.
-//
-// The cutover fields are set apart from each other here, unlike on the live
-// site where the TLS 1.2 and the post-quantum ones flip at the same instants,
-// so a section that reads the wrong pair of fields fails too.
 
 var (
 	pinnedKeepTagRE = regexp.MustCompile(`(?s)<(/?)(a|span)\b([^>]*)>`)
@@ -114,52 +110,25 @@ func TestPinnedSectionParagraphs(t *testing.T) {
 		{
 			name:    "TLS 1.3",
 			heading: "Version",
-			ci:      &clientInfo{TLSVersion: "TLS 1.3", TLS12ImprovableCutoverPassed: true, TLS12BadCutoverPassed: true},
+			ci:      &clientInfo{TLSVersion: "TLS 1.3"},
 			want: []string{
 				pinnedGood + `Your client is using TLS 1.3, the most modern version of the encryption protocol. It gives you access to the fastest, most secure encryption possible on the web.`,
 				pinnedLearnMore("version"),
 			},
 		},
 		{
-			name:    "TLS 1.2 before the cutovers",
+			name:    "TLS 1.2",
 			heading: "Version",
-			ci:      &clientInfo{TLSVersion: "TLS 1.2", NoPQImprovableCutoverPassed: true, NoPQBadCutoverPassed: true},
-			want: []string{
-				pinnedGood + `Your client is using TLS 1.2. TLS 1.2 is being phased out with TLS 1.3 taking its place. On June 14th, 2026 at 10 AM PT, TLS 1.2 clients will be marked as Improvable, and on December 14th, 2026 at 10 AM PT, they will be marked as Bad. Upgrading to TLS 1.3 protects against downgrade attacks, gives lower-latency handshakes, and is the only version that supports modern post-quantum algorithm.`,
-				pinnedLearnMore("version"),
-			},
-		},
-		{
-			name:    "TLS 1.2 after the Improvable cutover",
-			heading: "Version",
-			ci:      &clientInfo{TLSVersion: "TLS 1.2", TLS12ImprovableCutoverPassed: true, NoPQBadCutoverPassed: true},
-			want: []string{
-				pinnedImprovable + `Your client is using TLS 1.2. TLS 1.3 is the most modern version with significant security and performance improvements, and TLS 1.2 is no longer to be used. Upgrading to TLS 1.3 protects against downgrade attacks, gives lower-latency handshakes, and is the only version that supports modern post-quantum algorithms. On December 14th, 2026, TLS 1.2 clients will be marked as Bad. Please upgrade to TLS 1.3 before then.`,
-				pinnedLearnMore("version"),
-			},
-		},
-		{
-			name:    "TLS 1.2 after the Bad cutover",
-			heading: "Version",
-			ci:      &clientInfo{TLSVersion: "TLS 1.2", TLS12ImprovableCutoverPassed: true, TLS12BadCutoverPassed: true},
+			ci:      &clientInfo{TLSVersion: "TLS 1.2"},
 			want: []string{
 				pinnedBad + `Your client is using TLS 1.2. TLS 1.3 is the most modern version with significant security and performance improvements, and TLS 1.2 is no longer to be used. Upgrading to TLS 1.3 protects against downgrade attacks, gives lower-latency handshakes, and is the only version that supports modern post-quantum algorithms.`,
 				pinnedLearnMore("version"),
 			},
 		},
 		{
-			name:    "TLS 1.1 before the Bad cutover",
+			name:    "TLS 1.1",
 			heading: "Version",
-			ci:      &clientInfo{TLSVersion: "TLS 1.1", TLS12ImprovableCutoverPassed: true, NoPQImprovableCutoverPassed: true, NoPQBadCutoverPassed: true},
-			want: []string{
-				pinnedImprovable + `Your client is using TLS 1.1. It is not susceptible to the BEAST attack, but it doesn't have AES-GCM available and is well behind the modern versions of the protocol. On December 14th, 2026 at 10 AM PT, TLS 1.1 will be marked as Bad alongside TLS 1.2. Upgrading to TLS 1.3 protects against downgrade attacks and is required for modern post-quantum key agreement.`,
-				pinnedLearnMore("version"),
-			},
-		},
-		{
-			name:    "TLS 1.1 after the Bad cutover",
-			heading: "Version",
-			ci:      &clientInfo{TLSVersion: "TLS 1.1", TLS12BadCutoverPassed: true},
+			ci:      &clientInfo{TLSVersion: "TLS 1.1"},
 			want: []string{
 				pinnedBad + `Your client is using TLS 1.1. It doesn't support post-quantum algorithms, doesn't have forward secrecy baked-in, and is vulnerable to various attacks. Upgrading to TLS 1.3 protects against downgrade attacks, gives lower-latency handshakes, and is the only version that supports modern post-quantum algorithms.`,
 				pinnedLearnMore("version"),
@@ -179,34 +148,16 @@ func TestPinnedSectionParagraphs(t *testing.T) {
 		{
 			name:    "post-quantum",
 			heading: "Post-Quantum Key Agreement",
-			ci:      &clientInfo{TLSVersion: "TLS 1.3", PostQuantumKeyAgreement: true, NoPQImprovableCutoverPassed: true, NoPQBadCutoverPassed: true},
+			ci:      &clientInfo{TLSVersion: "TLS 1.3", PostQuantumKeyAgreement: true},
 			want: []string{
 				pinnedGood + `Your client supports post-quantum key agreement. This protects your connections against attacks by future cryptographically-relevant quantum computers.`,
 				pinnedLearnMore("post-quantum-key-agreement"),
 			},
 		},
 		{
-			name:    "no post-quantum before the cutovers",
+			name:    "no post-quantum",
 			heading: "Post-Quantum Key Agreement",
-			ci:      &clientInfo{TLSVersion: "TLS 1.3", TLS12ImprovableCutoverPassed: true, TLS12BadCutoverPassed: true},
-			want: []string{
-				pinnedGood + pinnedPQNoCommon + `On June 14th, 2026 at 10 AM PT, clients without post-quantum key agreement will be marked as Improvable, and on December 14th, 2026 at 10 AM PT they will be marked as Bad.`,
-				pinnedLearnMore("post-quantum-key-agreement"),
-			},
-		},
-		{
-			name:    "no post-quantum after the Improvable cutover",
-			heading: "Post-Quantum Key Agreement",
-			ci:      &clientInfo{TLSVersion: "TLS 1.3", NoPQImprovableCutoverPassed: true, TLS12BadCutoverPassed: true},
-			want: []string{
-				pinnedImprovable + pinnedPQNoCommon + `As of June 14th, 2026 at 10 AM PT, clients without post-quantum key agreement are marked as Improvable. On December 14th, 2026 at 10 AM PT, they will be marked as Bad.`,
-				pinnedLearnMore("post-quantum-key-agreement"),
-			},
-		},
-		{
-			name:    "no post-quantum after the Bad cutover",
-			heading: "Post-Quantum Key Agreement",
-			ci:      &clientInfo{TLSVersion: "TLS 1.3", NoPQImprovableCutoverPassed: true, NoPQBadCutoverPassed: true},
+			ci:      &clientInfo{TLSVersion: "TLS 1.3"},
 			want: []string{
 				pinnedBad + pinnedPQNoCommon + `Clients without post-quantum key agreement are marked as Bad.`,
 				pinnedLearnMore("post-quantum-key-agreement"),
@@ -504,11 +455,9 @@ func TestPinnedSectionHeadings(t *testing.T) {
 func TestPinnedNothingOutsideSections(t *testing.T) {
 	clients := []*clientInfo{
 		{TLSVersion: "TLS 1.3", Rating: okay, PostQuantumKeyAgreement: true, EphemeralKeysSupported: true, SessionTicketsSupported: true, GivenCipherSuites: []string{"TLS_AES_128_GCM_SHA256"}, GivenNamedGroups: []string{"X25519MLKEM768"}, GivenSignatureAlgorithms: []string{"ed25519"}},
-		{TLSVersion: "TLS 1.2", Rating: improvable, TLS12ImprovableCutoverPassed: true, NoPQImprovableCutoverPassed: true, UnknownCipherSuiteSupported: true},
-		{TLSVersion: "TLS 1.2", Rating: bad, TLS12ImprovableCutoverPassed: true, TLS12BadCutoverPassed: true, NoPQImprovableCutoverPassed: true, NoPQBadCutoverPassed: true},
-		{TLSVersion: "TLS 1.2", Rating: okay},
-		{TLSVersion: "TLS 1.1", Rating: improvable},
-		{TLSVersion: "TLS 1.1", Rating: bad, TLS12ImprovableCutoverPassed: true, TLS12BadCutoverPassed: true},
+		{TLSVersion: "TLS 1.2", Rating: improvable, UnknownCipherSuiteSupported: true},
+		{TLSVersion: "TLS 1.2", Rating: bad},
+		{TLSVersion: "TLS 1.1", Rating: bad},
 		{TLSVersion: "TLS 1.0", Rating: bad, TLSCompressionSupported: true, BEASTVuln: true, InsecureCipherSuites: map[string][]string{"TLS_RSA_WITH_RC4_128_SHA": {rc4Reason}}},
 		{TLSVersion: "TLS 1.0", Rating: bad, BEASTVuln: true, AbleToDetectNMinusOneSplitting: true},
 		{TLSVersion: "TLS 1.0", Rating: okay, AbleToDetectNMinusOneSplitting: true},

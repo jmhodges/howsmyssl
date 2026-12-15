@@ -8,10 +8,9 @@ import (
 	"testing"
 )
 
-// These tests pin the page texts that page_sections_test.go leaves out: the
-// opening lines of the "Given Cipher Suites" and "Given Named Groups"
-// sections, and the day the TLS 1.1 text says TLS 1.1 turns Bad. Each text is
-// checked whole and inside its own section, so swapping two of them or
+// These tests pin the opening lines of the "Given Cipher Suites" and "Given
+// Named Groups" sections, which page_sections_test.go leaves out. Each text
+// is checked whole and inside its own section, so swapping the two or
 // dropping one fails.
 
 var (
@@ -79,24 +78,5 @@ func TestPinnedGivenListOpeningLines(t *testing.T) {
 				t.Errorf("section %q opens with %q, want %q", tc.heading, got, tc.want)
 			}
 		})
-	}
-}
-
-func TestPinnedTLS11BadDate(t *testing.T) {
-	const want = "On December 14th, 2026 at 10 AM PT, TLS 1.1 will be marked as Bad alongside TLS 1.2."
-	// Before the cutover, a TLS 1.1 client is Improvable and is told the day
-	// it turns Bad.
-	before := pinnedText(pinnedSection(t, &clientInfo{TLSVersion: "TLS 1.1"}, "Version"))
-	if !strings.Contains(before, want) {
-		t.Errorf("TLS 1.1 before the cutover: version section %q doesn't hold %q", before, want)
-	}
-	// After it, the client is Bad and the date is gone.
-	after := pinnedText(pinnedSection(t, &clientInfo{
-		TLSVersion:                   "TLS 1.1",
-		TLS12ImprovableCutoverPassed: true,
-		TLS12BadCutoverPassed:        true,
-	}, "Version"))
-	if strings.Contains(after, "will be marked as Bad") {
-		t.Errorf("TLS 1.1 after the cutover: version section %q still says it will be marked as Bad", after)
 	}
 }
