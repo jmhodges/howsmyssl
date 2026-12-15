@@ -2,7 +2,6 @@ package main
 
 import (
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -15,30 +14,25 @@ import (
 // rating: session tickets aren't part of it.
 func TestSessionTicketsSupported(t *testing.T) {
 	const grease = 0x0B // one of RFC 8701's values for this extension
-	atBad := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
 
 	check := func(t *testing.T, st tls.ConnectionState, want bool) {
 		t.Helper()
-		ci := clientInfoFromState(st, preCutover)
+		ci := clientInfoFromState(st)
 		if ci.SessionTicketsSupported != want {
 			t.Errorf("SessionTicketsSupported with session_ticket %t and modes %v: want %t, got %t",
 				st.SessionTicketsSupported, st.PSKModes, want, ci.SessionTicketsSupported)
 		}
 		// The modes decide that one answer and no other: the rest of the
-		// report is what the same ClientHello gets without them, before and
-		// after the cutovers.
+		// report is what the same ClientHello gets without them.
 		without := st
 		without.PSKModes = nil
-		for _, now := range []time.Time{preCutover, atBad} {
-			wantCI := clientInfoFromState(without, now)
-			gotCI := clientInfoFromState(st, now)
-			if gotCI.Rating != wantCI.Rating {
-				t.Errorf("Rating at %s: want %s (as without the modes), got %s", now, wantCI.Rating, gotCI.Rating)
-			}
-			gotCI.SessionTicketsSupported = wantCI.SessionTicketsSupported
-			if diff := cmp.Diff(wantCI, gotCI); diff != "" {
-				t.Errorf("report at %s, but for SessionTicketsSupported (-without the modes +with):\n%s", now, diff)
-			}
+		wantCI := clientInfoFromState(without)
+		if ci.Rating != wantCI.Rating {
+			t.Errorf("Rating: want %s (as without the modes), got %s", wantCI.Rating, ci.Rating)
+		}
+		ci.SessionTicketsSupported = wantCI.SessionTicketsSupported
+		if diff := cmp.Diff(wantCI, ci); diff != "" {
+			t.Errorf("report, but for SessionTicketsSupported (-without the modes +with):\n%s", diff)
 		}
 	}
 
