@@ -11,8 +11,8 @@ import (
 )
 
 // IDEA and the export-grade RC2 suites count against a client wherever they
-// are in its list. Here each one is offered last, where a 3DES suite would be
-// let off as a last resort.
+// are in its list. Here each one is offered last but for the client's own TLS
+// 1.3 suites, where a 3DES suite would be let off as a last resort.
 func TestIDEAAndExportRC2Suites(t *testing.T) {
 	tests := []struct {
 		suite  uint16
@@ -27,13 +27,16 @@ func TestIDEAAndExportRC2Suites(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			// TLS 1.3 and the post-quantum group leave the rating to
+			// the suite.
 			clientConf := &ztls.Config{
-				MaxVersion:   ztls.VersionTLS12,
-				CipherSuites: []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
-				ForceSuites:  true,
+				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				ForceSuites:      true,
+				CurvePreferences: postQuantumTestGroups(),
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
+			wantTLS13WithPostQuantum(t, ci)
 
 			if !slices.Contains(ci.GivenCipherSuites, tc.name) {
 				t.Errorf("given cipher suites: want %s among them, got %v", tc.name, ci.GivenCipherSuites)
