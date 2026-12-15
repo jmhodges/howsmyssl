@@ -11,9 +11,15 @@ import (
 )
 
 // IDEA and the export-grade RC2 suites count against a client wherever they
-// are in its list. Here each one is offered last but for the client's own TLS
-// 1.3 suites, where a 3DES suite would be let off as a last resort.
+// are in its list. Here each one is offered last but for the TLS 1.3 suites,
+// where a 3DES suite would be let off as a last resort.
+//
+// The client lists the TLS 1.3 suites itself, after the two the test is
+// about: with ForceSuites, a zcrypto/tls that sends CipherSuites as they are
+// adds none, and the server refuses a TLS 1.3 handshake that lists none. A
+// zcrypto/tls that adds its own sends them twice, which changes nothing here.
 func TestIDEAAndExportRC2Suites(t *testing.T) {
+	const strong = "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
 	tests := []struct {
 		suite  uint16
 		name   string
@@ -30,24 +36,63 @@ func TestIDEAAndExportRC2Suites(t *testing.T) {
 			// TLS 1.3 and the post-quantum group leave the rating to
 			// the suite.
 			clientConf := &ztls.Config{
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				CipherSuites: []uint16{
+					ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+					tc.suite,
+					ztls.TLS_AES_128_GCM_SHA256,
+					ztls.TLS_AES_256_GCM_SHA384,
+					ztls.TLS_CHACHA20_POLY1305_SHA256,
+				},
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c)
-			wantTLS13WithPostQuantum(t, ci)
 
-			if !slices.Contains(ci.GivenCipherSuites, tc.name) {
-				t.Errorf("given cipher suites: want %s among them, got %v", tc.name, ci.GivenCipherSuites)
+			check := func(t *testing.T, ci *clientInfo, wantGiven []string) {
+				t.Helper()
+				wantTLS13WithPostQuantum(t, ci)
+				if got := withoutTLS13Suites(ci.GivenCipherSuites); !cmp.Equal(wantGiven, got) {
+					t.Errorf("given cipher suites, the TLS 1.3 ones left out: want %v, got %v", wantGiven, got)
+				}
+				want := map[string][]string{tc.name: {tc.reason}}
+				if !cmp.Equal(want, ci.InsecureCipherSuites) {
+					t.Errorf("insecure cipher suites: want %v, got %v", want, ci.InsecureCipherSuites)
+				}
+				if ci.Rating != bad {
+					t.Errorf("rating: want %s, got %s", bad, ci.Rating)
+				}
 			}
-			want := map[string][]string{tc.name: {tc.reason}}
-			if !cmp.Equal(want, ci.InsecureCipherSuites) {
-				t.Errorf("insecure cipher suites: want %v, got %v", want, ci.InsecureCipherSuites)
-			}
-			if ci.Rating != bad {
-				t.Errorf("rating: want %s, got %s", bad, ci.Rating)
-			}
+
+			// As the client sent it: the suite under test is the last
+			// one before the TLS 1.3 suites, and the only one flagged.
+			check(t, pullClientInfo(c), []string{strong, tc.name})
+
+			// The same handshake with the suite as the very last entry
+			// of the list, and as the very first. Whether a forced list
+			// can end in the suite depends on the zcrypto/tls in use, so
+			// these two go by the handshake's state with its list put in
+			// another order.
+			st := c.ConnectionState()
+			t.Run("LastOfAll", func(t *testing.T) {
+				st.ClientCipherSuites = []uint16{
+					ztls.TLS_AES_128_GCM_SHA256,
+					ztls.TLS_AES_256_GCM_SHA384,
+					ztls.TLS_CHACHA20_POLY1305_SHA256,
+					ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+					tc.suite,
+				}
+				check(t, clientInfoFromState(st), []string{strong, tc.name})
+			})
+			t.Run("First", func(t *testing.T) {
+				st.ClientCipherSuites = []uint16{
+					tc.suite,
+					ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+					ztls.TLS_AES_128_GCM_SHA256,
+					ztls.TLS_AES_256_GCM_SHA384,
+					ztls.TLS_CHACHA20_POLY1305_SHA256,
+				}
+				check(t, clientInfoFromState(st), []string{tc.name, strong})
+			})
 		})
 	}
 }
