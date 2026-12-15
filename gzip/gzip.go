@@ -4,6 +4,8 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 )
 
 // Thanks to Andrew Gerrand for inspiration:
@@ -26,10 +28,15 @@ type gzipResponseWriter struct {
 	filterFn func(http.ResponseWriter, *http.Request) bool
 }
 
-// Make sure the filter function is applied.
-func (w *gzipResponseWriter) applyFilter() {
+// Make sure the filter function is applied. code is the status the response
+// goes out with.
+func (w *gzipResponseWriter) applyFilter(code int) {
 	if !w.filtered {
-		if w.dogzip = w.filterFn(w, w.r); w.dogzip {
+		// A partial response carries only some bytes of the file, as its
+		// Content-Range or multipart body says. Compressing them would make
+		// that wrong, so it goes out as it is.
+		partial := code == http.StatusPartialContent
+		if w.dogzip = !partial && w.filterFn(w, w.r); w.dogzip {
 			setGzipHeaders(w.Header())
 		}
 		w.filtered = true
@@ -39,7 +46,7 @@ func (w *gzipResponseWriter) applyFilter() {
 // Unambiguous Write() implementation (otherwise both ResponseWriter and Writer
 // want to claim this method).
 func (w *gzipResponseWriter) Write(b []byte) (int, error) {
-	w.applyFilter()
+	w.applyFilter(http.StatusOK)
 	if w.dogzip {
 		// Write compressed
 		return w.Writer.Write(b)
@@ -50,7 +57,7 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 
 // Intercept the WriteHeader call to correctly set the GZIP headers.
 func (w *gzipResponseWriter) WriteHeader(code int) {
-	w.applyFilter()
+	w.applyFilter(code)
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -76,7 +83,7 @@ func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
 func (w *gzipResponseWriter) FlushError() error {
 	// Decide on compression before the headers go out with the flush, so
 	// they match the body that follows.
-	w.applyFilter()
+	w.applyFilter(http.StatusOK)
 	if w.dogzip {
 		if f, ok := w.Writer.(interface{ Flush() error }); ok {
 			if err := f.Flush(); err != nil {
@@ -174,13 +181,46 @@ func setVaryHeader(hdr http.Header) {
 	}
 }
 
-// Checks if the client accepts GZIP-encoded responses.
+// Checks if the client accepts GZIP-encoded responses. Each coding in
+// Accept-Encoding may carry a weight, and a weight of zero means the client
+// refuses that coding (RFC 9110, section 12.5.3). What the client says about
+// gzip itself wins over what it says about "*".
 func acceptsGzip(hdr http.Header) bool {
-	ok := HeaderMatch(hdr, "Accept-Encoding", HmContains, "gzip")
-	if !ok {
-		ok = HeaderMatch(hdr, "Accept-Encoding", HmEquals, "*")
+	gzipSeen, gzipOK, starOK := false, false, false
+	for _, v := range hdr["Accept-Encoding"] {
+		for part := range strings.SplitSeq(v, ",") {
+			coding, params, _ := strings.Cut(part, ";")
+			wanted := codingWeight(params) > 0
+			switch strings.ToLower(strings.TrimSpace(coding)) {
+			case "gzip", "x-gzip":
+				gzipSeen = true
+				gzipOK = gzipOK || wanted
+			case "*":
+				starOK = starOK || wanted
+			}
+		}
 	}
-	return ok
+	if gzipSeen {
+		return gzipOK
+	}
+	return starOK
+}
+
+// codingWeight returns the q value among a coding's parameters, or 1 if there
+// is none or it can't be read.
+func codingWeight(params string) float64 {
+	for p := range strings.SplitSeq(params, ";") {
+		name, val, ok := strings.Cut(p, "=")
+		if !ok || strings.ToLower(strings.TrimSpace(name)) != "q" {
+			continue
+		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		if err != nil {
+			return 1
+		}
+		return q
+	}
+	return 1
 }
 
 func setGzipHeaders(hdr http.Header) {
