@@ -35,7 +35,7 @@ func TestRepeatedSuitesListEachReasonOnce(t *testing.T) {
 	}
 	// TLS 1.3 and the post-quantum group leave the rating to the suites.
 	clientConf := &ztls.Config{
-		CipherSuites:     suites,
+		CipherSuites:     forcedSuitesAtTLS13(suites...),
 		ForceSuites:      true,
 		CurvePreferences: postQuantumTestGroups(),
 	}
