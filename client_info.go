@@ -95,25 +95,25 @@ func clientInfoFromState(st tls.ConnectionState) *clientInfo {
 				d.AbleToDetectNMinusOneSplitting = st.AbleToDetectNMinusOneSplitting
 			}
 			if fewBitCipherSuites[s] {
-				d.InsecureCipherSuites[s] = append(d.InsecureCipherSuites[s], fewBitReason)
+				addReason(d.InsecureCipherSuites, s, fewBitReason)
 			}
 			if ideaCipherSuites[s] {
 				d.InsecureCipherSuites[s] = append(d.InsecureCipherSuites[s], ideaReason)
 			}
 			if nullCipherSuites[s] {
-				d.InsecureCipherSuites[s] = append(d.InsecureCipherSuites[s], nullReason)
+				addReason(d.InsecureCipherSuites, s, nullReason)
 			}
 			if nullAuthCipherSuites[s] {
-				d.InsecureCipherSuites[s] = append(d.InsecureCipherSuites[s], nullAuthReason)
+				addReason(d.InsecureCipherSuites, s, nullAuthReason)
 			}
 			if rc4CipherSuites[s] {
-				d.InsecureCipherSuites[s] = append(d.InsecureCipherSuites[s], rc4Reason)
+				addReason(d.InsecureCipherSuites, s, rc4Reason)
 			}
 			if sweet32CipherSuites[s] {
 				sweet32Seen = append(sweet32Seen, s)
 			} else if len(sweet32Seen) != 0 && !metaCipherSuites[ci] && !tls13Suites[ci] {
 				for _, seen := range sweet32Seen {
-					d.InsecureCipherSuites[seen] = append(d.InsecureCipherSuites[seen], sweet32Reason)
+					addReason(d.InsecureCipherSuites, seen, sweet32Reason)
 				}
 				sweet32Seen = []string{}
 			}
@@ -124,7 +124,7 @@ func clientInfoFromState(st tls.ConnectionState) *clientInfo {
 				s = fmt.Sprintf("Some unknown cipher suite: %#04x", ci)
 			} else {
 				s = w
-				d.InsecureCipherSuites[s] = append(d.InsecureCipherSuites[s], weirdNSSReason)
+				addReason(d.InsecureCipherSuites, s, weirdNSSReason)
 			}
 		}
 		d.GivenCipherSuites = append(d.GivenCipherSuites, s)
@@ -202,6 +202,15 @@ func clientInfoFromState(st tls.ConnectionState) *clientInfo {
 	}
 
 	return d
+}
+
+// addReason adds reason to suite's reasons in m, unless it's already there. A
+// client can list the same suite many times, and the report lists each reason
+// once.
+func addReason(m map[string][]string, suite, reason string) {
+	if !slices.Contains(m[suite], reason) {
+		m[suite] = append(m[suite], reason)
+	}
 }
 
 // offersTLS13Handshake reports whether a ClientHello with the given cipher
