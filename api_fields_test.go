@@ -221,7 +221,7 @@ func TestAPIFieldListsKeepOrderAndNames(t *testing.T) {
 	if v := c.ConnectionState().Version; v != tls.VersionTLS12 {
 		t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS12, v)
 	}
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 
 	wantSuites := []string{
 		"TLS_GREASE_IS_THE_WORD_0A",
@@ -337,7 +337,7 @@ func TestAPIFieldsOfAnOldClient(t *testing.T) {
 	if v := c.ConnectionState().Version; v != tls.VersionTLS10 {
 		t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS10, v)
 	}
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 
 	if ci.GivenNamedGroups == nil || ci.GivenSignatureAlgorithms == nil {
 		t.Errorf("GivenNamedGroups and GivenSignatureAlgorithms: want empty, not nil, got %#v and %#v", ci.GivenNamedGroups, ci.GivenSignatureAlgorithms)
@@ -363,7 +363,7 @@ func TestAPIFieldsOfAnOldClient(t *testing.T) {
 		h2, label, text string
 	}{
 		{"Version", "bad Bad", "Your client is using TLS 1.0, which is very old"},
-		{"Post-Quantum Key Agreement", "okay Good", "Your client does not support post-quantum key agreement."},
+		{"Post-Quantum Key Agreement", "bad Bad", "Your client does not support post-quantum key agreement."},
 		{"Ephemeral Key Support", "improvable Improvable", "Ephemeral keys are not used in any of the cipher suites"},
 		{"Session Ticket Support", "okay Good", "Session tickets are supported in your client."},
 		{"TLS Compression", "bad Bad", "Your TLS client supports compressing the settings"},
@@ -394,7 +394,7 @@ func TestAPIFieldsOfATLS12Client(t *testing.T) {
 		sigAlgs: []uint16{0x0804, 0x0401},
 	}
 	c := h.connect(t)
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 
 	got := apiFieldJSON(t, ci)
 	for key, want := range map[string]string{
@@ -413,7 +413,7 @@ func TestAPIFieldsOfATLS12Client(t *testing.T) {
 	sections := []struct {
 		h2, label, text string
 	}{
-		{"Version", "okay Good", "Your client is using TLS 1.2."},
+		{"Version", "bad Bad", "Your client is using TLS 1.2."},
 		{"Post-Quantum Key Agreement", "okay Good", "Your client supports post-quantum key agreement."},
 		{"Ephemeral Key Support", "okay Good", "Ephemeral keys are used in some of the cipher suites"},
 		{"Session Ticket Support", "improvable Improvable", "Session tickets are not supported in your client."},
@@ -453,7 +453,7 @@ func TestAPIFieldTLSVersion(t *testing.T) {
 			if v := c.ConnectionState().Version; v != tc.version {
 				t.Fatalf("negotiated version: want %#04x, got %#04x", tc.version, v)
 			}
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
 			if ci.TLSVersion != tc.want {
 				t.Errorf("TLSVersion: want %s, got %s", tc.want, ci.TLSVersion)
 			}
