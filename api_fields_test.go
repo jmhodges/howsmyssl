@@ -120,16 +120,22 @@ func (h apiFieldHello) connect(t *testing.T) *tls.Conn {
 	})
 }
 
+// apiFieldJSONBody returns the body of the API's answer for ci. Without a
+// callback that is the report as JSON and nothing else, which
+// TestReportJSONPCallback holds the API's renderer to.
+func apiFieldJSONBody(t *testing.T, ci *clientInfo) []byte {
+	t.Helper()
+	b, err := json.Marshal(ci)
+	if err != nil {
+		t.Fatalf("json.Marshal: %s", err)
+	}
+	return b
+}
+
 // apiFieldJSON returns the API's answer for ci, keyed by field.
 func apiFieldJSON(t *testing.T, ci *clientInfo) map[string]json.RawMessage {
 	t.Helper()
-	b, status, contentType, err := allowedRenderJSON(httptest.NewRequest("GET", "/a/check", nil), ci)
-	if err != nil {
-		t.Fatalf("allowedRenderJSON: %s", err)
-	}
-	if status != http.StatusOK || contentType != "application/json" {
-		t.Errorf("status and content type: want %d and application/json, got %d and %s", http.StatusOK, status, contentType)
-	}
+	b := apiFieldJSONBody(t, ci)
 	got := make(map[string]json.RawMessage)
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatalf("json.Unmarshal: %s (%s)", err, b)
@@ -137,21 +143,15 @@ func apiFieldJSON(t *testing.T, ci *clientInfo) map[string]json.RawMessage {
 	return got
 }
 
-// apiFieldPage returns the page for ci.
+// apiFieldPage returns the page for ci: the page's template, filled in with
+// the report.
 func apiFieldPage(t *testing.T, ci *clientInfo) string {
 	t.Helper()
-	index = loadIndex()
-	b, status, contentType, err := renderHTML(httptest.NewRequest("GET", "/", nil), ci)
-	if err != nil {
-		t.Fatalf("renderHTML: %s", err)
+	b := new(bytes.Buffer)
+	if err := loadIndex().Execute(b, ci); err != nil {
+		t.Fatalf("rendering the page: %s", err)
 	}
-	if status != http.StatusOK {
-		t.Errorf("status: want %d, got %d", http.StatusOK, status)
-	}
-	if contentType != "text/html;charset=utf-8" {
-		t.Errorf("content type: want text/html;charset=utf-8, got %s", contentType)
-	}
-	return string(b)
+	return b.String()
 }
 
 // apiFieldSection returns the page's section with the heading h2, from the
@@ -343,10 +343,7 @@ func TestAPIFieldsOfAnOldClient(t *testing.T) {
 		t.Errorf("GivenNamedGroups and GivenSignatureAlgorithms: want empty, not nil, got %#v and %#v", ci.GivenNamedGroups, ci.GivenSignatureAlgorithms)
 	}
 
-	b, _, _, err := allowedRenderJSON(httptest.NewRequest("GET", "/a/check", nil), ci)
-	if err != nil {
-		t.Fatalf("allowedRenderJSON: %s", err)
-	}
+	b := apiFieldJSONBody(t, ci)
 	want := `{"given_cipher_suites":["TLS_RSA_WITH_AES_128_CBC_SHA","SSL_RSA_FIPS_WITH_DES_CBC_SHA","Some unknown cipher suite: 0x00e0"],` +
 		`"given_named_groups":[],"given_signature_algorithms":[],` +
 		`"post_quantum_key_agreement":false,"ephemeral_keys_supported":false,"session_ticket_supported":true,` +
