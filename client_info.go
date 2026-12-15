@@ -87,9 +87,14 @@ var actualSupportedVersions = map[uint16]string{
 }
 
 func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
+	return clientInfoFromState(c.ConnectionState(), now)
+}
+
+// clientInfoFromState is pullClientInfo without the connection, so that tests
+// can describe ClientHellos that none of our test clients will send.
+func clientInfoFromState(st tls.ConnectionState, now time.Time) *clientInfo {
 	d := &clientInfo{InsecureCipherSuites: make(map[string][]string)}
 
-	st := c.ConnectionState()
 	if !st.HandshakeComplete {
 		panic("given a TLS conn that has not completed its handshake")
 	}
@@ -139,7 +144,8 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 	// TLS 1.3 cipher suite names carry no key exchange, so the "DHE_" check
 	// above never matches them. Every TLS 1.3 handshake a client can get
 	// from a server it has no pre-shared key with is (EC)DHE.
-	if offersTLS13Handshake(st.ClientCipherSuites, st.SupportedVersions) {
+	offersTLS13 := offersTLS13Handshake(st.ClientCipherSuites, st.SupportedVersions)
+	if offersTLS13 {
 		d.EphemeralKeysSupported = true
 	}
 	d.PostQuantumKeyAgreement = false
@@ -159,6 +165,14 @@ func pullClientInfo(c *tls.Conn, now time.Time) *clientInfo {
 	d.GivenSignatureAlgorithms = renderSignatureSchemes(st.SupportedSignatureAlgorithms)
 
 	d.SessionTicketsSupported = st.SessionTicketsSupported
+	// TLS 1.3 replaced the session_ticket extension with
+	// psk_key_exchange_modes (RFC 8446, Section 4.2.9): a TLS 1.3 client lists
+	// there the ways it will resume from a ticket, and needn't send
+	// session_ticket at all. The modes mean nothing to a client that can't
+	// get a TLS 1.3 handshake.
+	if offersTLS13 && (slices.Contains(st.PSKModes, pskModeKE) || slices.Contains(st.PSKModes, pskModeDHEKE)) {
+		d.SessionTicketsSupported = true
+	}
 
 	for _, cm := range st.CompressionMethods {
 		if cm != 0x0 {
@@ -220,6 +234,13 @@ func offersTLS13Handshake(suites, versions []uint16) bool {
 	}
 	return slices.ContainsFunc(suites, func(ci uint16) bool { return tls13Suites[ci] })
 }
+
+// The PskKeyExchangeMode values of RFC 8446, Section 4.2.9. Any other value,
+// RFC 8701's GREASE ones included, is no way to use a session ticket.
+const (
+	pskModeKE    uint8 = 0 // psk_ke
+	pskModeDHEKE uint8 = 1 // psk_dhe_ke
+)
 
 // renderSignatureSchemes maps TLS SignatureScheme codepoints to their IANA
 // registry names, falling back to a hex string for unknown values. It always
