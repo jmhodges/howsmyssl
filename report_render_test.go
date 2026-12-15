@@ -1,12 +1,20 @@
 package main
 
 import (
+	"context"
+	origtls "crypto/tls"
 	"encoding/json"
+	"expvar"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	howhttptest "github.com/jmhodges/howsmyssl/howhttp/httptest"
 )
 
 // These tests cover how a report that is not all good is written out as
@@ -88,49 +96,32 @@ func TestReportHTMLForFlaggedClients(t *testing.T) {
 		{
 			name: "Improvable",
 			ci: &clientInfo{
-				GivenCipherSuites:    []string{"TLS_RSA_WITH_AES_128_GCM_SHA256"},
-				InsecureCipherSuites: map[string][]string{},
-				TLSVersion:           "TLS 1.1",
-				Rating:               improvable,
+				GivenCipherSuites:       []string{"TLS_RSA_WITH_AES_128_GCM_SHA256"},
+				GivenNamedGroups:        []string{"X25519MLKEM768"},
+				PostQuantumKeyAgreement: true,
+				InsecureCipherSuites:    map[string][]string{},
+				TLSVersion:              "TLS 1.3",
+				Rating:                  improvable,
 			},
 			wantHero: `<span class="hero-unit-improvable">Improvable</span>`,
 		},
 		{
 			// The Version section has a branch for each of TLS 1.2 and
-			// TLS 1.1 on each side of the cutovers.
-			name: "TLS12AfterImprovableCutover",
+			// TLS 1.1.
+			name: "TLS12",
 			ci: &clientInfo{
-				InsecureCipherSuites:         map[string][]string{},
-				TLSVersion:                   "TLS 1.2",
-				Rating:                       improvable,
-				TLS12ImprovableCutoverPassed: true,
-				NoPQImprovableCutoverPassed:  true,
-			},
-			wantHero: `<span class="hero-unit-improvable">Improvable</span>`,
-		},
-		{
-			name: "TLS12AfterBadCutover",
-			ci: &clientInfo{
-				InsecureCipherSuites:         map[string][]string{},
-				TLSVersion:                   "TLS 1.2",
-				Rating:                       bad,
-				TLS12ImprovableCutoverPassed: true,
-				TLS12BadCutoverPassed:        true,
-				NoPQImprovableCutoverPassed:  true,
-				NoPQBadCutoverPassed:         true,
+				InsecureCipherSuites: map[string][]string{},
+				TLSVersion:           "TLS 1.2",
+				Rating:               bad,
 			},
 			wantHero: `<span class="hero-unit-bad">Bad</span>`,
 		},
 		{
-			name: "TLS11AfterBadCutover",
+			name: "TLS11",
 			ci: &clientInfo{
-				InsecureCipherSuites:         map[string][]string{},
-				TLSVersion:                   "TLS 1.1",
-				Rating:                       bad,
-				TLS12ImprovableCutoverPassed: true,
-				TLS12BadCutoverPassed:        true,
-				NoPQImprovableCutoverPassed:  true,
-				NoPQBadCutoverPassed:         true,
+				InsecureCipherSuites: map[string][]string{},
+				TLSVersion:           "TLS 1.1",
+				Rating:               bad,
 			},
 			wantHero: `<span class="hero-unit-bad">Bad</span>`,
 		},
@@ -164,8 +155,8 @@ func TestReportHTMLForFlaggedClients(t *testing.T) {
 			wantUnknown: true,
 		},
 		{
-			// Every finding at its worst, and after both cutovers, so
-			// that each bad branch of the page runs once.
+			// Every finding at its worst, so that each bad branch of the
+			// page runs once.
 			name: "EverythingBad",
 			ci: &clientInfo{
 				GivenCipherSuites:              []string{"TLS_RSA_WITH_AES_128_CBC_SHA", "SSL_RSA_FIPS_WITH_3DES_EDE_CBC_SHA", "Some unknown cipher suite: 0xfffd"},
@@ -178,12 +169,8 @@ func TestReportHTMLForFlaggedClients(t *testing.T) {
 				InsecureCipherSuites: map[string][]string{
 					"SSL_RSA_FIPS_WITH_3DES_EDE_CBC_SHA": {weirdNSSReason},
 				},
-				TLSVersion:                   "TLS 1.0",
-				Rating:                       bad,
-				TLS12ImprovableCutoverPassed: true,
-				TLS12BadCutoverPassed:        true,
-				NoPQImprovableCutoverPassed:  true,
-				NoPQBadCutoverPassed:         true,
+				TLSVersion: "TLS 1.0",
+				Rating:     bad,
 			},
 			wantHero:    `<span class="hero-unit-bad">Bad</span>`,
 			wantUnknown: true,
@@ -302,11 +289,6 @@ func TestReportJSONFlags(t *testing.T) {
 			},
 			TLSVersion: "TLS 1.0",
 			Rating:     bad,
-			// The page reads these four. They are not part of the API.
-			TLS12ImprovableCutoverPassed: true,
-			TLS12BadCutoverPassed:        true,
-			NoPQImprovableCutoverPassed:  true,
-			NoPQBadCutoverPassed:         true,
 		}
 		b, _, _, err := allowedRenderJSON(r, ci)
 		if err != nil {
@@ -325,11 +307,6 @@ func TestReportJSONFlags(t *testing.T) {
 		for k, w := range want {
 			if string(got[k]) != w {
 				t.Errorf("%s: want %s, got %s", k, w, got[k])
-			}
-		}
-		for k := range got {
-			if strings.Contains(strings.ToLower(k), "cutover") {
-				t.Errorf("%s: the cutover flags are for the page, and should not be in the API", k)
 			}
 		}
 	})
@@ -401,5 +378,153 @@ func TestReportJSONPCallback(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestReportHandlersForRatedClients drives the web page, the JSON API and
+// JSONP through the same mux and handlers production uses, for a client of
+// each rating that Go's own TLS client can be set up as. The page gives no
+// dates: the rules that once had them hold whenever the page is asked for.
+// The test server takes nothing older than TLS 1.2.
+func TestReportHandlersForRatedClients(t *testing.T) {
+	index = loadIndex()
+
+	stats := newStatusStats(new(expvar.Map).Init())
+	am := &allowMaps{
+		AllowTheseDomains: make(map[string]bool),
+		AllowSubdomainsOn: make(map[string]bool),
+		BlockedDomains:    make(map[string]bool),
+	}
+	ama := &atomic.Pointer[allowMaps]{}
+	ama.Store(am)
+	oa := newOriginAllower(ama, "testhostname", nullLogClient{}, new(expvar.Map).Init(), newTestLogger(t))
+	tm := tlsMux("", "www.howsmyssl.com", "www.howsmyssl.com", makeStaticHandler(stats), handleWeb, oa, newTestLogger(t), newTestLogger(t))
+	srv := howhttptest.NewServer(tm)
+	defer srv.Close()
+
+	// Text and labels from when the rules for TLS 1.2 and for post-quantum
+	// key agreement had dates still to come, or just passed.
+	dated := []string{
+		`will be marked as`, `As of `, `14th, 2026`,
+		`Improvable</span> Your client is using`,
+		`Improvable</span> Your client does not support post-quantum`,
+		`Good</span> Your client is using TLS 1.2`,
+		`Good</span> Your client does not support post-quantum`,
+	}
+	clients := []struct {
+		name   string
+		conf   func(*origtls.Config)
+		rating rating
+		// Collapsed-whitespace snippets the web page must and must not hold.
+		want, notWant []string
+	}{
+		{
+			name:   "Modern",
+			conf:   func(*origtls.Config) {},
+			rating: okay,
+			want: []string{
+				`<span class="label okay">Good</span> Your client is using TLS 1.3,`,
+				`<span class="label okay">Good</span> Your client supports post-quantum key agreement.`,
+			},
+			notWant: append([]string{`label bad`}, dated...),
+		},
+		{
+			name:   "TLS13NoPQ",
+			conf:   func(c *origtls.Config) { c.CurvePreferences = []origtls.CurveID{origtls.X25519} },
+			rating: bad,
+			want: []string{
+				`<span class="label okay">Good</span> Your client is using TLS 1.3,`,
+				`<span class="label bad">Bad</span> Your client does not support post-quantum key agreement.`,
+				`attacks. Clients without post-quantum key agreement are marked as Bad. </p>`,
+			},
+			notWant: dated,
+		},
+		{
+			name:   "TLS12",
+			conf:   func(c *origtls.Config) { c.MaxVersion = origtls.VersionTLS12 },
+			rating: bad,
+			want: []string{
+				`<span class="label bad">Bad</span> Your client is using TLS 1.2.`,
+				`is the only version that supports modern post-quantum algorithms. </p>`,
+				`<span class="label bad">Bad</span> Your client does not support post-quantum key agreement.`,
+				`attacks. Clients without post-quantum key agreement are marked as Bad. </p>`,
+			},
+			notWant: dated,
+		},
+	}
+
+	get := func(t *testing.T, c *http.Client, path string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		r, err := http.NewRequestWithContext(ctx, "GET", srv.URL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %s", err)
+		}
+		resp, err := c.Do(r)
+		if err != nil {
+			t.Fatalf("Get %s: %s", path, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %s", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status: want %d, got %d", path, http.StatusOK, resp.StatusCode)
+		}
+		return string(b)
+	}
+	apiRating := func(t *testing.T, body string) rating {
+		t.Helper()
+		var ci struct {
+			Rating rating `json:"rating"`
+		}
+		if err := json.Unmarshal([]byte(body), &ci); err != nil {
+			t.Fatalf("unmarshal %q: %s", body, err)
+		}
+		return ci.Rating
+	}
+
+	for _, cl := range clients {
+		t.Run(cl.name, func(t *testing.T) {
+			tlsConf := srv.ClientTLSConfig()
+			cl.conf(tlsConf)
+			c := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConf, ForceAttemptHTTP2: true}}
+			defer c.CloseIdleConnections()
+
+			if got := apiRating(t, get(t, c, "/a/check")); got != cl.rating {
+				t.Errorf("JSON rating: want %s, got %s", cl.rating, got)
+			}
+
+			jsonp := get(t, c, "/a/check?callback=parseTLS")
+			inner, ok := strings.CutPrefix(jsonp, "parseTLS(")
+			if !ok {
+				t.Fatalf("JSONP body: want parseTLS(...), got %q", jsonp)
+			}
+			inner, ok = strings.CutSuffix(inner, ");")
+			if !ok {
+				t.Fatalf("JSONP body: want parseTLS(...);, got %q", jsonp)
+			}
+			if got := apiRating(t, inner); got != cl.rating {
+				t.Errorf("JSONP rating: want %s, got %s", cl.rating, got)
+			}
+
+			page := strings.Join(strings.Fields(get(t, c, "/")), " ")
+			hero := `<span class="hero-unit-` + string(ratingSpan(cl.rating)) + `">` + string(cl.rating) + `</span>`
+			if !strings.Contains(page, hero) {
+				t.Errorf("web page: missing %q", hero)
+			}
+			for _, s := range cl.want {
+				if !strings.Contains(page, s) {
+					t.Errorf("web page: missing %q", s)
+				}
+			}
+			for _, s := range cl.notWant {
+				if strings.Contains(page, s) {
+					t.Errorf("web page: should not contain %q", s)
+				}
+			}
+		})
 	}
 }

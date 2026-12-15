@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- Build stage ----
-FROM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS build
+FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS build
 
 WORKDIR /src
 
@@ -20,7 +20,7 @@ RUN go build \
 # Debian slim with ca-certificates already baked in (rather than distroless
 # static) so the shell can expand the environment variables passed to the
 # command below, and so the Google Cloud Logging TLS calls can verify certs.
-FROM cacertsfriend/ca-certs-images:debian-13-slim@sha256:371a194bf372c188cad42bc8efc1e6a822acfcd9b1cf591f759d22f7c5d1118e
+FROM cacertsfriend/ca-certs-images:debian-13-slim@sha256:cdf304c947109b128bb3ba20ab03df4ccca8d511f2486b2ac53833446b05ccd9
 
 RUN useradd --uid 10001 --no-create-home app
 
