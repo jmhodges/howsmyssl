@@ -110,31 +110,38 @@ type HostnameError struct {
 
 func (h HostnameError) Error() string {
 	c := h.Certificate
+	maxNamesIncluded := 100
 
-	var valid string
+	var valid strings.Builder
 	if ip := net.ParseIP(h.Host); ip != nil {
 		// Trying to validate an IP
 		if len(c.IPAddresses) == 0 {
 			return "x509: cannot validate certificate for " + h.Host + " because it doesn't contain any IP SANs"
 		}
+		if len(c.IPAddresses) >= maxNamesIncluded {
+			return fmt.Sprintf("x509: certificate is valid for %d IP SANs, but none matched %s", len(c.IPAddresses), h.Host)
+		}
 		for _, san := range c.IPAddresses {
-			if len(valid) > 0 {
-				valid += ", "
+			if valid.Len() > 0 {
+				valid.WriteString(", ")
 			}
-			valid += san.String()
+			valid.WriteString(san.String())
 		}
 	} else {
 		if c.hasSANExtension() {
-			valid = strings.Join(c.DNSNames, ", ")
+			if len(c.DNSNames) >= maxNamesIncluded {
+				return fmt.Sprintf("x509: certificate is valid for %d names, but none matched %s", len(c.DNSNames), h.Host)
+			}
+			valid.WriteString(strings.Join(c.DNSNames, ", "))
 		} else {
-			valid = c.Subject.CommonName
+			valid.WriteString(c.Subject.CommonName)
 		}
 	}
 
-	if len(valid) == 0 {
+	if valid.Len() == 0 {
 		return "x509: certificate is not valid for any names, but wanted to match " + h.Host
 	}
-	return "x509: certificate is valid for " + valid + ", not " + h.Host
+	return "x509: certificate is valid for " + valid.String() + ", not " + h.Host
 }
 
 // UnknownAuthorityError results when the certificate issuer is unknown
@@ -343,7 +350,11 @@ func (c *Certificate) Verify(opts VerifyOptions) (current, expired, never []Cert
 		return
 	}
 
-	current, expired, never = FilterByDate(chains, opts.CurrentTime)
+	now := opts.CurrentTime
+	if now.IsZero() {
+		now = time.Now()
+	}
+	current, expired, never = FilterByDate(chains, now)
 	if len(current) == 0 {
 		if len(expired) > 0 {
 			err = CertificateInvalidError{c, Expired}
@@ -633,8 +644,10 @@ func FilterByDate(chains []CertificateChain, now time.Time) (current, expired, n
 			lowerBound = later(lowerBound, c.NotBefore)
 			upperBound = earlier(upperBound, c.NotAfter)
 		}
-		valid := lowerBound.Before(now) && upperBound.After(now)
-		wasValid := lowerBound.Before(upperBound)
+		// RFC 5280 section 4.1.2.5: the validity period runs from notBefore
+		// through notAfter, inclusive.
+		valid := !lowerBound.After(now) && !upperBound.Before(now)
+		wasValid := !lowerBound.After(upperBound)
 		if valid && !wasValid {
 			// Math/logic tells us this is impossible.
 			panic("valid && !wasValid should not be possible")

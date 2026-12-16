@@ -1264,9 +1264,9 @@ func (h UnhandledCriticalExtension) Error() string {
 	return fmt.Sprintf("x509: unhandled critical extension: %s | %s", h.oid, h.message)
 }
 
-// TimeInValidityPeriod returns true if NotBefore < t < NotAfter
+// TimeInValidityPeriod returns true if NotBefore <= t <= NotAfter
 func (c *Certificate) TimeInValidityPeriod(t time.Time) bool {
-	return c.NotBefore.Before(t) && c.NotAfter.After(t)
+	return !c.NotBefore.After(t) && !c.NotAfter.Before(t)
 }
 
 // RFC 5280 4.2.1.4

@@ -54,8 +54,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/weppos/publicsuffix-go v0.50.4-0.20261109160800-8c84761b913c h1:HgAzYUTxpuCE63OgSZ0LmZtHYAAVe3K77RmZerSomR8=
 github.com/weppos/publicsuffix-go v0.50.4-0.20261109160800-8c84761b913c/go.mod h1:/rOa781xBykZhHK/I3QeHo92qdDKVmKZKF7s8qAEM/4=
-github.com/zmap/zcrypto v0.0.0-20261211194025-ad9283931e73 h1:nypt2mA83MnbV6Sm+dKujQNVQLjBrX/NaA+bp8R3ZoI=
-github.com/zmap/zcrypto v0.0.0-20261211194025-ad9283931e73/go.mod h1:0CUQtlW66SKJwY3Ib2eg9pgAfGO/KCX4oJepCMSwig8=
+github.com/zmap/zcrypto v0.0.0-20261213052429-1fa98b28a39b h1:TrH5QZHQQARqal0viHgzI8Ue9x5M5il7LmuBjKBVLDU=
+github.com/zmap/zcrypto v0.0.0-20261213052429-1fa98b28a39b/go.mod h1:0CUQtlW66SKJwY3Ib2eg9pgAfGO/KCX4oJepCMSwig8=
 go.opencensus.io v0.24.0 h1:y73uSU6J157QMP2kn2r30vwW1A2W2WFwSCGnAVxeaD0=
 go.opencensus.io v0.24.0/go.mod h1:vNK8G9p7aAivkbmorf4v+7Hgx+Zs0yY+0fOtgBfjQKo=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
