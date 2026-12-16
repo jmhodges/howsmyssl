@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
-	"encoding/json"
+	"errors"
 	"expvar"
 	"flag"
 	"fmt"
@@ -56,6 +56,8 @@ var (
 	allowLogName   = flag.String("allowLogName", "test_howsmyssl_allowance_checks", "the name to Google Cloud Logging log to send API allowance check data to")
 	adminAddr      = flag.String("adminAddr", "localhost:4567", "address to boot the admin server on")
 	headless       = flag.Bool("headless", false, "Run without templates")
+
+	clientStatsInterval = flag.Duration("clientStatsInterval", 0, "how often to write, to stdout, counts of the TLS features clients offered (one count per report built, summed over all clients, rounded to tens; nothing is written for fewer than 100 reports, or for a feature that fewer than 10 offered). 0 turns the counting off; otherwise at least 1m")
 
 	apiVars         = expvar.NewMap("api")
 	staticVars      = expvar.NewMap("static")
@@ -180,6 +182,10 @@ func main() {
 
 	stdoutLogger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	requestLogger := stdoutLogger.WithGroup("requests")
+	reportStats, err = startClientStats(context.Background(), *clientStatsInterval, stdoutLogger.WithGroup("clientStats"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	m := tlsMux(
 		routeHost,
 		redirectHost,
@@ -246,6 +252,7 @@ func main() {
 	wg.Wait()
 	cancel()
 	gclog.Flush()
+	reportStats.close()
 }
 
 // Returns routeHost, redirectHost
@@ -331,16 +338,15 @@ func plaintextMux(redirectHost string, requestLogger *slog.Logger) http.Handler 
 
 const htmlContentType = "text/html;charset=utf-8"
 
-func renderHTML(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
-	b := new(bytes.Buffer)
-	err := index.Execute(b, data)
+func renderHTML(r *http.Request, rep *connReport) ([]byte, int, string, error) {
+	b, err := rep.html()
 	if err != nil {
 		return nil, 0, "", err
 	}
-	return b.Bytes(), http.StatusOK, htmlContentType, nil
+	return b, http.StatusOK, htmlContentType, nil
 }
 
-func disallowedRenderJSON(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
+func disallowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string, error) {
 	callback := r.FormValue("callback")
 	sanitizedCallback := nonAlphaNumeric.ReplaceAll([]byte(callback), []byte(""))
 
@@ -353,19 +359,33 @@ func disallowedRenderJSON(r *http.Request, data *clientInfo) ([]byte, int, strin
 	return disallowedOriginBody, http.StatusBadRequest, "application/json", nil
 }
 
-func allowedRenderJSON(r *http.Request, data *clientInfo) ([]byte, int, string, error) {
+func allowedRenderJSON(r *http.Request, rep *connReport) ([]byte, int, string, error) {
+	parts, status, contentType, err := allowedRenderJSONParts(r, rep)
+	if err != nil {
+		return nil, 0, contentType, err
+	}
+	if len(parts) == 1 {
+		return parts[0], status, contentType, nil
+	}
+	return bytes.Join(parts, nil), status, contentType, nil
+}
+
+// allowedRenderJSONParts is allowedRenderJSON with the body in the parts to
+// write, in order. One of the parts is the connection's shared JSON itself,
+// so a JSONP callback is put around it without copying it.
+func allowedRenderJSONParts(r *http.Request, rep *connReport) ([][]byte, int, string, error) {
 	callback := r.FormValue("callback")
 	sanitizedCallback := nonAlphaNumeric.ReplaceAll([]byte(callback), []byte(""))
 
-	marshalled, err := json.Marshal(data)
+	marshalled, err := rep.json()
 	if err != nil {
 		return nil, 0, htmlContentType, err
 	}
 	if len(sanitizedCallback) > 0 {
-		return fmt.Appendf(nil, "%s(%s);", sanitizedCallback, marshalled), http.StatusOK, "application/javascript", nil
+		return [][]byte{append(sanitizedCallback, '('), marshalled, []byte(");")}, http.StatusOK, "application/javascript", nil
 	}
 
-	return marshalled, http.StatusOK, "application/json", nil
+	return [][]byte{marshalled}, http.StatusOK, "application/json", nil
 }
 
 func handleWeb(w http.ResponseWriter, r *http.Request) {
@@ -392,21 +412,44 @@ type apiHandler struct {
 	allowLogger *slog.Logger
 }
 
+// maxAPIBodyBytes is the most of a request body the API will read. The API
+// takes its two parameters, callback and key, from the query string, but
+// r.FormValue also reads them from a form in the body, so a caller that
+// posts them as a form keeps working. Nothing else in the body is used.
+const maxAPIBodyBytes = 16 << 10
+
 func (ah *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	apiRequests.Add(1)
 
+	// Without this limit r.FormValue reads a form of many megabytes into
+	// memory, and writes the files of a larger multipart form to disk.
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
+
 	detectedDomain, ok := ah.oa.Allow(r)
 
-	renderJSON := allowedRenderJSON
-	if !ok {
-		renderJSON = disallowedRenderJSON
-	}
-
 	ah.allowLogger.InfoContext(r.Context(), "API allowance decision", "detectedDomain", detectedDomain, "allowed", ok, "originHeader", r.Header.Get("Origin"), "referrerHeader", r.Header.Get("Referer"))
-	handleTLSClientInfo(w, r, apiStatuses, renderJSON)
+	if !ok {
+		handleTLSClientInfo(w, r, apiStatuses, disallowedRenderJSON)
+		return
+	}
+	handleTLSClientInfoParts(w, r, apiStatuses, allowedRenderJSONParts)
 }
 
-func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *clientInfo) ([]byte, int, string, error)) {
+// reportStats counts what clients offer across the reports that
+// handleTLSClientInfo builds. It is nil, and counts nothing, unless
+// -clientStatsInterval is set.
+var reportStats *clientStats
+
+func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *connReport) ([]byte, int, string, error)) {
+	handleTLSClientInfoParts(w, r, statuses, func(r *http.Request, rep *connReport) ([][]byte, int, string, error) {
+		bs, status, contentType, err := render(r, rep)
+		return [][]byte{bs}, status, contentType, err
+	})
+}
+
+// handleTLSClientInfoParts is handleTLSClientInfo for a render that returns
+// the body as the parts to write, in order.
+func handleTLSClientInfoParts(w http.ResponseWriter, r *http.Request, statuses *statusStats, render func(*http.Request, *connReport) ([][]byte, int, string, error)) {
 	// Instead of using w.(http.Hijacker).Hijack to pull the underlying
 	// connection, we grab the one we smuggled into the context for this
 	// request. We do this smuggling instead of using http.Hijcker.Hijack to
@@ -419,21 +462,31 @@ func handleTLSClientInfo(w http.ResponseWriter, r *http.Request, statuses *statu
 		response500(w, r)
 		return
 	}
-	data := pullClientInfo(tc, time.Now())
-	bs, status, contentType, err := render(r, data)
+	rep := connReportFor(r, tc)
+	if reportStats != nil {
+		reportStats.observe(tc.ConnectionState(), rep.info.Rating)
+	}
+	parts, status, contentType, err := render(r, rep)
 	if err != nil {
 		log.Printf("handleTLSClientInfo: unable to execute render: %s\n", err)
 		response500(w, r)
 		return
 	}
 	defaultResponseHeaders(w.Header(), r, contentType)
-	contentLength := int64(len(bs))
+	contentLength := int64(0)
+	for _, bs := range parts {
+		contentLength += int64(len(bs))
+	}
 	// We set Content-Length here to stay backwards compatiable with some
 	// clients who wouldn't be able to handle a `Transfer-Encoding: chunked`
 	// response. The Go http server won't automatically add it over a few KB.
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	w.WriteHeader(status)
-	w.Write(bs)
+	for _, bs := range parts {
+		if _, err := w.Write(bs); err != nil {
+			return
+		}
+	}
 }
 
 func defaultResponseHeaders(h http.Header, _r *http.Request, contentType string) {
@@ -569,12 +622,28 @@ func makeStaticHandler(stats *statusStats) http.HandlerFunc {
 	if err != nil {
 		log.Fatalf("unable to create static file sub-filesystem: %s", err)
 	}
-	h := http.StripPrefix("/s/", http.FileServer(http.FS(sub)))
+	h := http.StripPrefix("/s/", http.FileServer(http.FS(notFoundOnInvalidPath{sub})))
 	return func(w http.ResponseWriter, r *http.Request) {
 		staticRequests.Add(1)
 		w = &statWriter{w: w, stats: stats}
 		h.ServeHTTP(w, r)
 	}
+}
+
+// notFoundOnInvalidPath is an fs.FS that answers a name fs.ValidPath refuses,
+// like one that isn't valid UTF-8 ("/s/%ff"), with fs.ErrNotExist instead of
+// the fs.ErrInvalid that fs.Sub gives. http.FileServer turns fs.ErrInvalid into
+// a 500, and a request for a file we don't have is a 404.
+type notFoundOnInvalidPath struct {
+	fs.FS
+}
+
+func (f notFoundOnInvalidPath) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	if errors.Is(err, fs.ErrInvalid) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return file, err
 }
 
 func ratingSpan(r rating) template.HTML {
@@ -708,7 +777,10 @@ func (lw *logResponseWriter) loggedStatus() int {
 type acmeRedirect string
 
 func (a acmeRedirect) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
+	// The path goes into Location as the client escaped it. r.URL.Path is
+	// decoded, so "%3F" or "%2F" there would change where the redirect goes,
+	// and "%00" would put a raw control byte in the header.
+	p := r.URL.EscapedPath()
 	if string(a) == "" {
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusNotFound)
