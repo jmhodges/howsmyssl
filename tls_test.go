@@ -847,16 +847,16 @@ func TestRatingVersionAndPostQuantum(t *testing.T) {
 	}{
 		{
 			// The suites are the ones zcrypto/tls offers by default up
-			// to TLS 1.2.
+			// to TLS 1.2, in the order it sends them.
 			name: "TLS12MaxWithPQ",
 			conf: fxOldTLSPQConfig(
 				[]uint16{ztls.VersionTLS12, ztls.VersionTLS11, ztls.VersionTLS10},
+				ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+				ztls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
 				ztls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 				ztls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
 				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 				ztls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-				ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-				ztls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
 				ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
 				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
 				ztls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
