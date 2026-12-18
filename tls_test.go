@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,9 +32,22 @@ func postQuantumTestGroups() []ztls.CurveID {
 	return []ztls.CurveID{0x11ec, ztls.X25519}
 }
 
+// forcedSuitesAtTLS13 returns the cipher suites of a zcrypto/tls test client
+// that sets ForceSuites and negotiates TLS 1.3: the suites the test asks for,
+// then the three TLS 1.3 suites zcrypto/tls implements. With ForceSuites,
+// zcrypto/tls sends its CipherSuites as they are and adds no TLS 1.3 suite of
+// its own, and the server refuses a TLS 1.3 handshake that lists none.
+func forcedSuitesAtTLS13(suites ...uint16) []uint16 {
+	return append(slices.Clone(suites),
+		ztls.TLS_AES_128_GCM_SHA256,
+		ztls.TLS_AES_256_GCM_SHA384,
+		ztls.TLS_CHACHA20_POLY1305_SHA256,
+	)
+}
+
 // withoutTLS13Suites returns the cipher suite names of a report without the
-// TLS 1.3 ones. A zcrypto/tls client that may negotiate TLS 1.3 adds its own
-// TLS 1.3 suites after the ones a test's ForceSuites asks for.
+// TLS 1.3 ones. A zcrypto/tls test client that negotiates TLS 1.3 lists them
+// after the suites its test is about: see forcedSuitesAtTLS13.
 func withoutTLS13Suites(names []string) []string {
 	tls13Names := make(map[string]bool)
 	for id := range tls13Suites {
@@ -223,9 +237,9 @@ func TestSweet32(t *testing.T) {
 	// GREASE, etc. In order to support testing this behavior, we use the
 	// zcrypto/tls client with ForceSuites: true so that the client sends the
 	// meta ciphersuites we ask for without dropping them like the client
-	// usually would. It negotiates TLS 1.3, which puts its own TLS 1.3
-	// ciphersuites after the ones we ask for, and lists a post-quantum group,
-	// so that the ciphersuites alone decide each rating.
+	// usually would. It negotiates TLS 1.3, with the TLS 1.3 ciphersuites
+	// after the ones we ask for (see forcedSuitesAtTLS13), and lists a
+	// post-quantum group, so that the ciphersuites alone decide each rating.
 	greaseCS := uint16(0x0A0A)
 	renegCS := uint16(0x00FF)
 	tests := []sweetTest{
@@ -264,7 +278,7 @@ func TestSweet32(t *testing.T) {
 		t.Run(strconv.Itoa(i),
 			func(t *testing.T) {
 				clientConf := &ztls.Config{
-					CipherSuites:     st.suites,
+					CipherSuites:     forcedSuitesAtTLS13(st.suites...),
 					ForceSuites:      true,
 					CurvePreferences: postQuantumTestGroups(),
 				}
@@ -306,8 +320,8 @@ func TestSweet32FallbackSCSV(t *testing.T) {
 	)
 	// The client negotiates TLS 1.3, as the real clients that send
 	// TLS_FALLBACK_SCSV to this server do, and lists a post-quantum group, so
-	// that the ciphersuites alone decide each rating. It puts its own TLS 1.3
-	// ciphersuites after the ones we ask for.
+	// that the ciphersuites alone decide each rating. The TLS 1.3 ciphersuites
+	// come after the ones we ask for (see forcedSuitesAtTLS13).
 	tests := []struct {
 		name     string
 		rating   rating
@@ -346,7 +360,7 @@ func TestSweet32FallbackSCSV(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			clientConf := &ztls.Config{
-				CipherSuites:     tc.suites,
+				CipherSuites:     forcedSuitesAtTLS13(tc.suites...),
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}
@@ -447,7 +461,7 @@ func TestRegisteredSuitesAreKnown(t *testing.T) {
 			// though it can't negotiate it. The client is at TLS 1.3 with
 			// a post-quantum group, so that nothing else rates it.
 			clientConf := &ztls.Config{
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}
@@ -766,7 +780,7 @@ func TestIntegrityOnlyTLS13Suites(t *testing.T) {
 			// doesn't implement. At TLS 1.3 and with a post-quantum group
 			// listed, the suite alone makes the client Bad.
 			clientConf := &ztls.Config{
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}
@@ -832,21 +846,33 @@ func TestRatingVersionAndPostQuantum(t *testing.T) {
 		wantVersion string
 	}{
 		{
+			// The suites are the ones zcrypto/tls offers by default up
+			// to TLS 1.2, in the order it sends them.
 			name: "TLS12MaxWithPQ",
-			conf: &ztls.Config{
-				MaxVersion:       ztls.VersionTLS12,
-				CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519},
-			},
+			conf: fxOldTLSPQConfig(
+				[]uint16{ztls.VersionTLS12, ztls.VersionTLS11, ztls.VersionTLS10},
+				ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+				ztls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+				ztls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				ztls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+				ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+				ztls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+				ztls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+				ztls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+				ztls.TLS_RSA_WITH_AES_128_CBC_SHA,
+				ztls.TLS_RSA_WITH_AES_256_CBC_SHA,
+				ztls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+				ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			),
 			wantVersion: "TLS 1.2",
 		},
 		{
-			name: "TLS11MaxWithPQ",
-			conf: &ztls.Config{
-				MinVersion:       ztls.VersionTLS11,
-				MaxVersion:       ztls.VersionTLS11,
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
-				CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519},
-			},
+			name:        "TLS11MaxWithPQ",
+			conf:        fxOldTLSPQConfig([]uint16{ztls.VersionTLS11}, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA),
 			wantVersion: "TLS 1.1",
 		},
 	} {

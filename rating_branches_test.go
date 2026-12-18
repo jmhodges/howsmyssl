@@ -78,11 +78,11 @@ func TestRatingBranchInsecureSuiteReasons(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// ForceSuites makes the zcrypto/tls client offer a suite it
-			// doesn't implement, ahead of its own TLS 1.3 ones. At TLS 1.3
+			// doesn't implement, ahead of the TLS 1.3 ones. At TLS 1.3
 			// and with a post-quantum group, the second suite is the only
 			// thing wrong with the client.
 			clientConf := &ztls.Config{
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}
@@ -111,7 +111,7 @@ func TestRatingBranchInsecureSuiteReasons(t *testing.T) {
 	// that makes each of the ratings above.
 	t.Run("StrongSuiteAlone", func(t *testing.T) {
 		clientConf := &ztls.Config{
-			CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305},
+			CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305),
 			ForceSuites:      true,
 			CurvePreferences: postQuantumTestGroups(),
 		}
@@ -200,12 +200,7 @@ func TestRatingBranchTLS10(t *testing.T) {
 		// compresses nothing and lists a post-quantum group: only the
 		// version is left to make it Bad. Its one suite has no ephemeral
 		// key exchange, which alone would make it Improvable.
-		clientConf := &ztls.Config{
-			MinVersion:       ztls.VersionTLS10,
-			MaxVersion:       ztls.VersionTLS10,
-			CipherSuites:     []uint16{ztls.TLS_RSA_WITH_AES_128_CBC_SHA},
-			CurvePreferences: postQuantumTestGroups(),
-		}
+		clientConf := fxOldTLSPQConfig([]uint16{ztls.VersionTLS10}, ztls.TLS_RSA_WITH_AES_128_CBC_SHA)
 		c := connectZtls(t, clientConf)
 		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
