@@ -378,7 +378,10 @@ for label, clk in CLOCKS.items():
         log("== %s at %s" % (b, clk))
         before = set(glob.glob(os.path.join(d, "side", "*.json")))
         cap = tcpdump_start(os.path.join(d, b + ".pcap"))
-        r = drive(b, d) if drivers.get(b) else {"browser": b, "session_errors": ["no driver"]}
+        try:
+            r = drive(b, d) if drivers.get(b) else {"browser": b, "session_errors": ["no driver"]}
+        except Exception as e:  # noqa: BLE001 - one browser's hang must not stop the others
+            r = {"browser": b, "session_errors": ["drive failed: %r" % (e,)]}
         if b in ("chrome", "edge") and not os.path.exists(os.path.join(d, b + ".json")):
             tcpdump_stop(cap)
             r["webdriver"] = dict(r)
