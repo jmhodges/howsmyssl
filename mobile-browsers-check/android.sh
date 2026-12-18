@@ -153,14 +153,11 @@ chrome_open() {
 }
 
 # --- Measure ----------------------------------------------------------------
-for label in 1759 1801; do
-  case $label in
-    1759) clk=2026-12-14T17:59:00Z ;;
-    1801) clk=2026-12-14T18:01:00Z ;;
-  esac
+for label in main; do
+  clk="main as checked out, no clock"
   dir="$OUT/at-$label"
   mkdir -p "$dir"
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk HOWSMYSSL_ANSWER_LOG="$dir/answers.jsonl" exec "$WORK/howsmyssl" \
+  (cd "$SITE" && HOWSMYSSL_ANSWER_LOG="$dir/answers.jsonl" exec "$WORK/howsmyssl" \
       -httpsAddr=127.0.0.1:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       > "$dir/server.stdout.log" 2> "$dir/server.stderr.log") &
   srv=$!

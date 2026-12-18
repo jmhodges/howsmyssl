@@ -51,13 +51,11 @@ Save-Native 'dotnet-info.txt' { dotnet --list-sdks; dotnet --list-runtimes }
 Save-Native 'go-version.txt' { go version }
 
 # --- Build the server from main, with the local clock seam --------------
-Copy-Item (Join-Path $Check 'zz_clock_env.go.txt') (Join-Path $Site 'zz_clock_env.go')
 $exe = Join-Path $Work 'howsmyssl.exe'
 Push-Location $Site
 go build -mod=vendor -o $exe .
 if ($LASTEXITCODE -ne 0) { throw 'server build failed' }
 Pop-Location
-Remove-Item (Join-Path $Site 'zz_clock_env.go')
 
 # --- Build the .NET and Go clients --------------------------------------
 dotnet build (Join-Path $Check 'dncheck\dncheck.csproj') -c Release -o (Join-Path $Work 'dncheck') --nologo -v q
@@ -77,7 +75,7 @@ Save-Native 'trust-ca.txt' { certutil -addstore -f Root (Join-Path $Site 'config
 # --- Measure ---------------------------------------------------------------
 $uri = 'https://localhost:10443/a/check'
 $irm = Join-Path $Check 'client-irm.ps1'
-$times = [ordered]@{ '1759' = '2026-12-14T17:59:00Z'; '1801' = '2026-12-14T18:01:00Z' }
+$times = [ordered]@{ 'main' = 'none: main as checked out' }
 $rows = @()
 foreach ($phase in 'image-as-is', 'policy-removed') {
 if ($phase -eq 'policy-removed') {
@@ -93,7 +91,6 @@ foreach ($label in $times.Keys) {
   $clk = $times[$label]
   $dir = Join-Path $Out "$phase\at-$label"
   New-Item -ItemType Directory -Force $dir | Out-Null
-  $env:HOWSMYSSL_CLOCK = $clk
   $srv = Start-Process -FilePath $exe -WorkingDirectory $Site -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $dir 'server.stdout.log') `
     -RedirectStandardError (Join-Path $dir 'server.stderr.log') `
@@ -126,7 +123,6 @@ foreach ($label in $times.Keys) {
 
   Stop-Process -Id $srv.Id -Force
   Start-Sleep -Seconds 1
-  Remove-Item Env:HOWSMYSSL_CLOCK
 
   foreach ($c in 'curl-exe', 'powershell51', 'pwsh7', 'dotnet-httpclient', 'go-control') {
     $p = Join-Path $dir "$c.json"

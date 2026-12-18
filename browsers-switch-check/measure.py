@@ -39,7 +39,7 @@ EXE = ".exe" if WIN else ""
 CA = os.path.join(SITE, "config", "development_ca_cert.pem")
 URL = "https://localhost:10443/a/check"
 SIDE = "https://localhost:10444/side-hello"
-CLOCKS = {"1759": "2026-12-14T17:59:00Z", "1801": "2026-12-14T18:01:00Z"}
+CLOCKS = {"main": "none: main as checked out"}
 
 
 def log(*a):
@@ -74,10 +74,7 @@ else:
 save("machine.txt", "\n".join(info) + "\n")
 
 # --- Build the server from main with the local clock seam, and the helpers ---
-seam = os.path.join(SITE, "zz_clock_env.go")
-shutil.copy(os.path.join(CHECK, "..", "windows-switch-check", "zz_clock_env.go.txt"), seam)
 code, outp = run(["go", "build", "-mod=vendor", "-o", os.path.join(WORK, "howsmyssl" + EXE), "."], cwd=SITE, timeout=600)
-os.remove(seam)
 if code != 0:
     log(outp)
     sys.exit("server build failed")
@@ -359,7 +356,7 @@ browsers = [b for b in ("chrome", "edge", "firefox", "safari") if bins.get(b) an
 for label, clk in CLOCKS.items():
     d = os.path.join(OUT, "at-" + label)
     os.makedirs(d, exist_ok=True)
-    env = dict(os.environ, HOWSMYSSL_CLOCK=clk)
+    env = dict(os.environ)
     srv = subprocess.Popen([os.path.join(WORK, "howsmyssl" + EXE), "-httpsAddr=:10443", "-httpAddr=127.0.0.1:10080",
                             "-adminAddr=127.0.0.1:4567", "-vhost=localhost:10443"],
                            cwd=SITE, env=env, stdout=open(os.path.join(d, "server.stdout.log"), "w"),

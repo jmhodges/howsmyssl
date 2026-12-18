@@ -44,9 +44,7 @@ xcrun simctl list devicetypes -j > "$WORK/devicetypes.json" 2>/dev/null
 go version > "$OUT/go-version.txt" 2>&1
 
 # --- Build the server from main, with the local clock seam -----------------
-cp "$CHECK/../windows-switch-check/zz_clock_env.go.txt" "$SITE/zz_clock_env.go"
 (cd "$SITE" && go build -mod=vendor -o "$WORK/howsmyssl" .) || { echo "server build failed"; exit 1; }
-rm "$SITE/zz_clock_env.go"
 
 # --- Host clients, for comparison: Go's TLS and the host Mac's URLSession ----
 mkdir -p "$WORK/gocontrol"
@@ -109,7 +107,7 @@ cat "$WORK/picked.txt" >> "$OUT/pick.txt"
 # --- A server at a pinned clock ----------------------------------------------
 start_server() {
   local clk=$1 dir=$2
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk exec "$WORK/howsmyssl" \
+  (cd "$SITE" && exec "$WORK/howsmyssl" \
       -httpsAddr=:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       >> "$dir/server.stdout.log" 2>> "$dir/server.stderr.log") &
   SRV=$!
@@ -122,7 +120,7 @@ start_server() {
 }
 stop_server() { kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; sleep 1; }
 
-CLOCKS=("1759 2026-12-14T17:59:00Z" "1801 2026-12-14T18:01:00Z")
+CLOCKS=("main main-as-checked-out-no-clock")
 
 # --- Host pass ---------------------------------------------------------------
 for c in "${CLOCKS[@]}"; do

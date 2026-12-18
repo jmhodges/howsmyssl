@@ -137,7 +137,7 @@ cap_stop() {
 win_start() {
   local clk=$1 dir=$2 name=$3
   cap_start "$dir/$name.pcap"
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk HOWSMYSSL_ANSWER_LOG="$dir/$name.answers.jsonl" exec "$WORK/howsmyssl" \
+  (cd "$SITE" && HOWSMYSSL_ANSWER_LOG="$dir/$name.answers.jsonl" exec "$WORK/howsmyssl" \
       -httpsAddr=:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       >> "$dir/server.stdout.log" 2>> "$dir/server.stderr.log") &
   SRV=$!
@@ -150,7 +150,7 @@ win_start() {
 }
 win_stop() { kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; cap_stop "$1"; sleep 1; }
 
-CLOCKS=("1759 2026-12-14T17:59:00Z" "1801 2026-12-14T18:01:00Z")
+CLOCKS=("main main-as-checked-out-no-clock")
 
 # The list is read on fd 3: simctl spawn would otherwise eat it from stdin.
 while read -r rt_id rt_ver udid <&3; do

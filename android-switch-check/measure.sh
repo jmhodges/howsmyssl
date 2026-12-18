@@ -41,9 +41,7 @@ tail -5 "$OUT/sdk-install.txt"
 "$ANDROID_HOME/emulator/emulator" -version > "$OUT/emulator-version.txt" 2>&1
 
 # --- Build the server from main, with the local clock seam -----------------
-cp "$CHECK/../windows-switch-check/zz_clock_env.go.txt" "$SITE/zz_clock_env.go"
 (cd "$SITE" && go build -mod=vendor -o "$WORK/howsmyssl" .) || { echo "server build failed"; exit 1; }
-rm "$SITE/zz_clock_env.go"
 go version > "$OUT/go-version.txt" 2>&1
 
 mkdir -p "$WORK/gocontrol"
@@ -149,14 +147,11 @@ fi
 "$ADB" reverse --list >> "$OUT/reverse.txt" 2>&1
 
 # --- Measure ----------------------------------------------------------------
-for label in 1759 1801; do
-  case $label in
-    1759) clk=2026-12-14T17:59:00Z ;;
-    1801) clk=2026-12-14T18:01:00Z ;;
-  esac
+for label in main; do
+  clk="main as checked out, no clock"
   dir="$OUT/at-$label"
   mkdir -p "$dir"
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk exec "$WORK/howsmyssl" \
+  (cd "$SITE" && exec "$WORK/howsmyssl" \
       -httpsAddr=127.0.0.1:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       > "$dir/server.stdout.log" 2> "$dir/server.stderr.log") &
   srv=$!

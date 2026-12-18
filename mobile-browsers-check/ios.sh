@@ -60,7 +60,7 @@ rsrv=$!
 
 start_server() {
   local clk=$1 dir=$2
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk HOWSMYSSL_ANSWER_LOG="$dir/answers.jsonl" exec "$WORK/howsmyssl" \
+  (cd "$SITE" && HOWSMYSSL_ANSWER_LOG="$dir/answers.jsonl" exec "$WORK/howsmyssl" \
       -httpsAddr=:10443 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       >> "$dir/server.stdout.log" 2>> "$dir/server.stderr.log") &
   SRV=$!
@@ -83,7 +83,7 @@ cap_stop() {
   "$WORK/hellocap.bin" pcap "$1" 10443 > "$1-hellos.json" 2> "$1-hellos.err"
 }
 
-CLOCKS=("1759 2026-12-14T17:59:00Z" "1801 2026-12-14T18:01:00Z")
+CLOCKS=("main main-as-checked-out-no-clock")
 
 while read -r rt_id rt_ver udid <&3; do
   [ -n "$udid" ] || continue

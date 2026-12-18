@@ -16,7 +16,7 @@ import re
 import sys
 
 OUT = os.path.abspath(sys.argv[1])
-CLOCKS = {"at-1759": "17:59", "at-1801": "18:01"}
+CLOCKS = {"at-main": "none (main)"}
 
 
 def nogrease(xs):

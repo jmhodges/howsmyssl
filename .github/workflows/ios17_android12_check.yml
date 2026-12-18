@@ -57,7 +57,7 @@ jobs:
       - name: Check out main (for the development CA)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          ref: 4fbf48323da878356afd846423b14524d486c4f0
           path: site
           persist-credentials: false
 
@@ -110,7 +110,7 @@ jobs:
       - name: Check out main's server code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          ref: 4fbf48323da878356afd846423b14524d486c4f0
           path: site
           persist-credentials: false
 
@@ -177,7 +177,7 @@ jobs:
       - name: Check out main's server code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 2cfd9d44009f641cfff479847d9c2a3af725a79f
+          ref: 4fbf48323da878356afd846423b14524d486c4f0
           path: site
           persist-credentials: false
 

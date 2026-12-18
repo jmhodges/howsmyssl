@@ -33,7 +33,7 @@ DOWNLOAD=${DOWNLOAD:-}
 MODES=${MODES:-none eof reset alert hold stall}
 CLIENTS=${CLIENTS:-safari wkwebview urlsession}
 CLIENTS_SET=${CLIENTS_SET:-}
-TRIES=${TRIES:-"1 2"}
+TRIES=${TRIES:-"1"}
 FAIL=${FAIL:-2}
 
 limit() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
@@ -133,7 +133,7 @@ fi
 
 win_start() {
   local clk=$1 dir=$2 name=$3 mode=$4
-  (cd "$SITE" && HOWSMYSSL_CLOCK=$clk HOWSMYSSL_ANSWER_LOG="$dir/$name.answers.jsonl" exec "$WORK/howsmyssl" \
+  (cd "$SITE" && HOWSMYSSL_ANSWER_LOG="$dir/$name.answers.jsonl" exec "$WORK/howsmyssl" \
       -httpsAddr=:10444 -httpAddr=127.0.0.1:10080 -adminAddr=127.0.0.1:4567 -vhost=localhost:10443 \
       >> "$dir/server.stdout.log" 2>> "$dir/server.stderr.log") &
   SRV=$!
@@ -210,7 +210,7 @@ while read -r rt_id rt_ver udid <&3; do
   } > "$rdir/setup.txt" 2>&1
 
   for try in $TRIES; do
-    if [ "$try" = 1 ]; then clk=2026-12-14T17:59:00Z; else clk=2026-12-14T18:01:00Z; fi
+    clk="main as checked out, no clock"
     dir="$rdir/try-$try"
     mkdir -p "$dir"
     echo "try $try: server clock $clk" > "$dir/clock.txt"
