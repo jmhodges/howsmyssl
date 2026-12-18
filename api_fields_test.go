@@ -968,7 +968,11 @@ func TestAPIFieldHeadersOnEveryAnswer(t *testing.T) {
 
 // A client that offers every cipher suite the API names gets a JSON answer
 // far over net/http's buffers, as real clients that offer many suites do,
-// and it carries the same headers as every other answer.
+// and it carries the same headers as every other answer. Two such clients
+// ask, one that offers no post-quantum key exchange group and one that
+// offers four. Each names its groups: with no CurvePreferences, zcrypto's
+// default list would decide which of the two this test has, and that list
+// changes between zcrypto versions.
 func TestAPIFieldHeadersOnALargeJSONAnswer(t *testing.T) {
 	srv := apiFieldServer(t)
 	roots := zx509.NewCertPool()
@@ -983,9 +987,34 @@ func TestAPIFieldHeadersOnALargeJSONAnswer(t *testing.T) {
 	}
 	slices.Sort(suites)
 
+	clients := []struct {
+		name        string
+		groups      []ztls.CurveID
+		wantGroups  []string
+		postQuantum bool
+	}{
+		{
+			name:       "classical groups",
+			groups:     []ztls.CurveID{ztls.X25519, ztls.CurveP256, ztls.CurveP384, ztls.CurveP521},
+			wantGroups: []string{"x25519", "secp256r1", "secp384r1", "secp521r1"},
+		},
+		{
+			name: "post-quantum groups",
+			groups: []ztls.CurveID{
+				ztls.X25519MLKEM768, ztls.SecP384r1MLKEM1024, ztls.SecP256r1MLKEM768, ztls.MLKEM1024,
+				ztls.X25519, ztls.CurveP256, ztls.CurveP384, ztls.CurveP521,
+			},
+			wantGroups: []string{
+				"X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "MLKEM1024",
+				"x25519", "secp256r1", "secp384r1", "secp521r1",
+			},
+			postQuantum: true,
+		},
+	}
+
 	// dial returns the TLS connection, and the TCP connection under it,
 	// which tells when it has ended.
-	dial := func(t *testing.T, proto string) (*ztls.Conn, *apiFieldConn) {
+	dial := func(t *testing.T, proto string, groups []ztls.CurveID) (*ztls.Conn, *apiFieldConn) {
 		t.Helper()
 		u, err := url.Parse(srv.URL)
 		if err != nil {
@@ -997,11 +1026,12 @@ func TestAPIFieldHeadersOnALargeJSONAnswer(t *testing.T) {
 		}
 		conn := newAPIFieldConn(nc)
 		zc := ztls.Client(conn, &ztls.Config{
-			ServerName:   "127.0.0.1",
-			RootCAs:      roots,
-			CipherSuites: suites,
-			ForceSuites:  true,
-			NextProtos:   []string{proto},
+			ServerName:       "127.0.0.1",
+			RootCAs:          roots,
+			CipherSuites:     suites,
+			ForceSuites:      true,
+			NextProtos:       []string{proto},
+			CurvePreferences: groups,
 		})
 		if err := zc.Handshake(); err != nil {
 			t.Fatalf("Handshake: %s", err)
@@ -1013,56 +1043,70 @@ func TestAPIFieldHeadersOnALargeJSONAnswer(t *testing.T) {
 	}
 
 	stuck := false
-	for _, proto := range []string{"http/1.1", "h2"} {
-		t.Run(proto, func(t *testing.T) {
-			zc, conn := dial(t, proto)
-			var rt http.RoundTripper
-			if proto == "h2" {
-				cc, err := (&http2.Transport{DisableCompression: true}).NewClientConn(zc)
-				if err != nil {
-					t.Fatalf("NewClientConn: %s", err)
-				}
-				rt = cc
-			} else {
-				rt = &http.Transport{
-					DisableCompression: true,
-					DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-						return zc, nil
-					},
-				}
-			}
-			r, err := http.NewRequestWithContext(t.Context(), "GET", srv.URL+"/a/check", nil)
-			if err != nil {
-				t.Fatalf("NewRequest: %s", err)
-			}
-			resp, err := rt.RoundTrip(r)
-			if err != nil {
-				t.Fatalf("RoundTrip: %s", err)
-			}
-			b, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err != nil {
-				t.Fatalf("ReadAll: %s", err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("status: want %d, got %d", http.StatusOK, resp.StatusCode)
-			}
-			apiFieldWantHeaders(t, resp, "application/json", len(b), b)
-			if len(b) <= 8<<10 {
-				t.Errorf("body: want more than %d bytes, got %d", 8<<10, len(b))
-			}
-			var ci struct {
-				Suites []string `json:"given_cipher_suites"`
-			}
-			if err := json.Unmarshal(b, &ci); err != nil {
-				t.Fatalf("json.Unmarshal: %s", err)
-			}
-			if len(ci.Suites) < len(suites) {
-				t.Errorf("given_cipher_suites: want at least the %d offered, got %d", len(suites), len(ci.Suites))
-			}
-			conn.waitForEnd(t, &stuck)
-			if tr, ok := rt.(*http.Transport); ok {
-				tr.CloseIdleConnections()
+	for _, cl := range clients {
+		t.Run(cl.name, func(t *testing.T) {
+			for _, proto := range []string{"http/1.1", "h2"} {
+				t.Run(proto, func(t *testing.T) {
+					zc, conn := dial(t, proto, cl.groups)
+					var rt http.RoundTripper
+					if proto == "h2" {
+						cc, err := (&http2.Transport{DisableCompression: true}).NewClientConn(zc)
+						if err != nil {
+							t.Fatalf("NewClientConn: %s", err)
+						}
+						rt = cc
+					} else {
+						rt = &http.Transport{
+							DisableCompression: true,
+							DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+								return zc, nil
+							},
+						}
+					}
+					r, err := http.NewRequestWithContext(t.Context(), "GET", srv.URL+"/a/check", nil)
+					if err != nil {
+						t.Fatalf("NewRequest: %s", err)
+					}
+					resp, err := rt.RoundTrip(r)
+					if err != nil {
+						t.Fatalf("RoundTrip: %s", err)
+					}
+					b, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						t.Fatalf("ReadAll: %s", err)
+					}
+					if resp.StatusCode != http.StatusOK {
+						t.Errorf("status: want %d, got %d", http.StatusOK, resp.StatusCode)
+					}
+					apiFieldWantHeaders(t, resp, "application/json", len(b), b)
+					if len(b) <= 8<<10 {
+						t.Errorf("body: want more than %d bytes, got %d", 8<<10, len(b))
+					}
+					var ci struct {
+						Suites      []string `json:"given_cipher_suites"`
+						Groups      []string `json:"given_named_groups"`
+						PostQuantum bool     `json:"post_quantum_key_agreement"`
+					}
+					if err := json.Unmarshal(b, &ci); err != nil {
+						t.Fatalf("json.Unmarshal: %s", err)
+					}
+					if len(ci.Suites) < len(suites) {
+						t.Errorf("given_cipher_suites: want at least the %d offered, got %d", len(suites), len(ci.Suites))
+					}
+					// That the server saw the groups this client names, and
+					// so which of the two kinds of client it answered.
+					if diff := cmp.Diff(cl.wantGroups, ci.Groups); diff != "" {
+						t.Errorf("given_named_groups (-want +got):\n%s", diff)
+					}
+					if ci.PostQuantum != cl.postQuantum {
+						t.Errorf("post_quantum_key_agreement: want %t, got %t", cl.postQuantum, ci.PostQuantum)
+					}
+					conn.waitForEnd(t, &stuck)
+					if tr, ok := rt.(*http.Transport); ok {
+						tr.CloseIdleConnections()
+					}
+				})
 			}
 		})
 	}
