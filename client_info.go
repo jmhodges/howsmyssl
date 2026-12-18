@@ -97,6 +97,9 @@ func clientInfoFromState(st tls.ConnectionState) *clientInfo {
 			if fewBitCipherSuites[s] {
 				addReason(d.InsecureCipherSuites, s, fewBitReason)
 			}
+			if ideaCipherSuites[s] {
+				addReason(d.InsecureCipherSuites, s, ideaReason)
+			}
 			if nullCipherSuites[s] {
 				addReason(d.InsecureCipherSuites, s, nullReason)
 			}
