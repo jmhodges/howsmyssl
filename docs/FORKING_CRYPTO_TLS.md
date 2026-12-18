@@ -260,11 +260,6 @@ SignatureAlgorithms []SignatureScheme
   }
   ```
 
-  howsmyssl's own server config switches session tickets off at every version
-  (`SessionTicketsDisabled` in `makeTLSConfig`), so production never gets as
-  far as this. The edit stays, for a server with tickets on, and
-  `tls10_resumed_flag_test.go` tests it with tickets switched back on.
-
 * In cipher-suite selection (`pickCipherSuite`), for TLS 1.0 clients prefer a CBC
   suite the client offered so the connection is BEAST-observable, and set
   `c.ableToDetectNMinusOneSplitting = true` when one is chosen (loop over
