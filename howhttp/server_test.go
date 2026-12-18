@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jmhodges/howsmyssl/howhttp"
@@ -96,163 +97,208 @@ func TestServer_DoubleShutdown(t *testing.T) {
 	}
 }
 
-// acceptSignalListener wraps a listener and closes entered the first time
-// Accept is called. Only the accept loop that Serve starts calls Accept, so
-// once entered is closed, Serve has won its race with Shutdown and Close: a
+// memListener is a net.Listener over in-memory connections. Its Accept
+// blocks on channels, not on the network, so a Serve waiting in it counts as
+// durably blocked inside a synctest bubble: synctest.Wait can return and the
+// bubble's fake clock can advance. entered is closed the first time Accept
+// is called. Only the accept loop that Serve starts calls Accept, so once
+// entered is closed, Serve has won its race with Shutdown and Close: a
 // Shutdown after that goes down the post-Serve path, not the pre-Serve
 // shortcut.
-type acceptSignalListener struct {
-	net.Listener
-	once    sync.Once
-	entered chan struct{}
+type memListener struct {
+	ch          chan net.Conn
+	done        chan struct{}
+	closeOnce   sync.Once
+	enteredOnce sync.Once
+	entered     chan struct{}
 }
 
-func (l *acceptSignalListener) Accept() (net.Conn, error) {
-	l.once.Do(func() { close(l.entered) })
-	return l.Listener.Accept()
+func newMemListener() *memListener {
+	return &memListener{
+		ch:      make(chan net.Conn),
+		done:    make(chan struct{}),
+		entered: make(chan struct{}),
+	}
 }
 
-// newServingSignalServer returns an unstarted server, like
-// howhttptest.NewUnstartedServer, and a channel that is closed once Serve has
-// started the accept loop.
-func newServingSignalServer(t *testing.T) (*howhttp.Server, <-chan struct{}) {
+func (l *memListener) Accept() (net.Conn, error) {
+	l.enteredOnce.Do(func() { close(l.entered) })
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *memListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *memListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+// dial returns the client end of a new in-memory connection to the server.
+func (l *memListener) dial(ctx context.Context) (net.Conn, error) {
+	server, client := net.Pipe()
+	select {
+	case l.ch <- server:
+		return client, nil
+	case <-l.done:
+		server.Close()
+		client.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		server.Close()
+		client.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// newServingSignalServer returns an unstarted server over a memListener. It
+// must be called inside a synctest bubble.
+func newServingSignalServer(t *testing.T) (*howhttp.Server, *memListener) {
 	t.Helper()
-	nl, err := net.Listen("tcp", "127.0.0.1:0")
+	ml := newMemListener()
+	hs, err := howhttp.NewServer(howhttp.NewListener(ml, new(expvar.Map).Init()), noopHandler)
 	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	li := &acceptSignalListener{
-		Listener: howhttp.NewListener(nl, new(expvar.Map).Init()),
-		entered:  make(chan struct{}),
-	}
-	hs, err := howhttp.NewServer(li, noopHandler)
-	if err != nil {
-		li.Close()
+		ml.Close()
 		t.Fatalf("howhttp.NewServer: %v", err)
 	}
 	t.Cleanup(func() { _ = hs.Close() })
-	return hs, li.entered
+	return hs, ml
 }
 
-// waitServing waits until Serve has started the accept loop.
-func waitServing(t *testing.T, serving <-chan struct{}) {
+// waitServing waits until every goroutine in the bubble is durably blocked
+// and then checks that Serve's accept loop is one of them, sitting in
+// Accept. No timeout needed: synctest.Wait returns as soon as the bubble
+// settles, however loaded the machine is.
+func waitServing(t *testing.T, ml *memListener) {
 	t.Helper()
+	synctest.Wait()
 	select {
-	case <-serving:
-	case <-time.After(10 * time.Second):
+	case <-ml.entered:
+	default:
 		t.Fatal("Serve did not start accepting connections")
 	}
 }
 
 func TestServer_ServeReturnsErrServerClosed(t *testing.T) {
-	hs, serving := newServingSignalServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		hs, ml := newServingSignalServer(t)
 
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- hs.Serve() }()
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- hs.Serve() }()
 
-	// Wait for Serve to enter the accept loop, so the test exercises the
-	// post-Serve path rather than the pre-Serve shortcut. A sleep here
-	// loses the race to Shutdown on a loaded machine.
-	waitServing(t, serving)
+		// Wait for Serve to enter the accept loop, so the test exercises
+		// the post-Serve path rather than the pre-Serve shortcut.
+		waitServing(t, ml)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := hs.Shutdown(ctx); err != nil {
-		t.Errorf("Shutdown: %v", err)
-	}
-
-	select {
-	case err := <-serveErr:
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("Serve returned %v, want http.ErrServerClosed", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := hs.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Serve did not return after Shutdown")
-	}
+
+		select {
+		case err := <-serveErr:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve returned %v, want http.ErrServerClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not return after Shutdown")
+		}
+	})
 }
 
 func TestServer_RepeatServeReturnsErrServerClosed(t *testing.T) {
-	hs, serving := newServingSignalServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		hs, ml := newServingSignalServer(t)
 
-	first := make(chan error, 1)
-	go func() { first <- hs.Serve() }()
+		first := make(chan error, 1)
+		go func() { first <- hs.Serve() }()
 
-	// Wait for Serve to enter the accept loop so the test exercises the
-	// post-startOnce path, not the pre-Serve fast path.
-	waitServing(t, serving)
+		// Wait for Serve to enter the accept loop so the test exercises the
+		// post-startOnce path, not the pre-Serve fast path.
+		waitServing(t, ml)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := hs.Shutdown(ctx); err != nil {
-		t.Errorf("Shutdown: %v", err)
-	}
-
-	select {
-	case err := <-first:
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("first Serve returned %v, want ErrServerClosed", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := hs.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("first Serve did not return after Shutdown")
-	}
 
-	// A second Serve call after the server is done must not block on a
-	// drained buffered channel — it has to return the same outcome.
-	second := make(chan error, 1)
-	go func() { second <- hs.Serve() }()
-	select {
-	case err := <-second:
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("second Serve returned %v, want ErrServerClosed", err)
+		select {
+		case err := <-first:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("first Serve returned %v, want ErrServerClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("first Serve did not return after Shutdown")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("second Serve hung — Serve is not safe to call after the server has stopped")
-	}
+
+		// A second Serve call after the server is done must not block on
+		// a drained buffered channel — it has to return the same outcome.
+		second := make(chan error, 1)
+		go func() { second <- hs.Serve() }()
+		select {
+		case err := <-second:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("second Serve returned %v, want ErrServerClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("second Serve hung — Serve is not safe to call after the server has stopped")
+		}
+	})
 }
 
 func TestServer_ConcurrentServeBothReturn(t *testing.T) {
-	hs, serving := newServingSignalServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		hs, ml := newServingSignalServer(t)
 
-	var wg sync.WaitGroup
-	errs := make([]error, 2)
-	wg.Add(len(errs))
-	for i := range errs {
-		go func(i int) {
-			defer wg.Done()
-			errs[i] = hs.Serve()
-		}(i)
-	}
-
-	// Wait until one of the Serve calls has started the accept loop. From
-	// then on, both calls are past the pre-Serve shortcut: the other one
-	// either already waits for the result or, when it gets there, finds
-	// the server started.
-	waitServing(t, serving)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := hs.Shutdown(ctx); err != nil {
-		t.Errorf("Shutdown: %v", err)
-	}
-
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("concurrent Serves did not both return after Shutdown")
-	}
-
-	for i, err := range errs {
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("Serve #%d returned %v, want ErrServerClosed", i, err)
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		wg.Add(len(errs))
+		for i := range errs {
+			go func(i int) {
+				defer wg.Done()
+				errs[i] = hs.Serve()
+			}(i)
 		}
-	}
+
+		// Once the bubble settles, both Serve calls are past the pre-Serve
+		// shortcut: one started the accept loop and both wait for the
+		// result.
+		waitServing(t, ml)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := hs.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("concurrent Serves did not both return after Shutdown")
+		}
+
+		for i, err := range errs {
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve #%d returned %v, want ErrServerClosed", i, err)
+			}
+		}
+	})
 }
 
-// serveBlockWindow is how long TestServer_ServeBlocksUntilShutdown watches
-// Serve, after serving requests, for an early return.
-const serveBlockWindow = 250 * time.Millisecond
+// serveBlockWindow is how long, on the bubble's fake clock,
+// TestServer_ServeBlocksUntilShutdown watches Serve for an early return
+// after serving requests. It's longer than every timeout NewServer sets, so
+// a Serve that returns when one of them fires is caught, and it costs no
+// real time.
+const serveBlockWindow = 10 * time.Minute
 
 // TestServer_ServeBlocksUntilShutdown checks Serve's contract on purpose:
 // Serve keeps running while the server is up and handling connections, and
@@ -260,70 +306,71 @@ const serveBlockWindow = 250 * time.Millisecond
 // above rely on that, but none of them would notice a Serve that returns
 // early.
 func TestServer_ServeBlocksUntilShutdown(t *testing.T) {
-	hs, serving, client, url := newTLSServingSignalServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		hs, ml, client, url := newTLSServingSignalServer(t)
 
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- hs.Serve() }()
-	waitServing(t, serving)
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- hs.Serve() }()
+		waitServing(t, ml)
 
-	notReturned := func(when string) {
-		t.Helper()
+		notReturned := func(when string) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case err := <-serveErr:
+				t.Fatalf("Serve returned %v %s, before Shutdown was called", err, when)
+			default:
+			}
+		}
+
+		// Each request takes a new connection through the accept loop, a
+		// TLS handshake and the HTTP/1.1 server, so Serve has to stay up
+		// through real traffic, not only an idle listener.
+		const requests = 5
+		for i := range requests {
+			res, err := client.Get(url)
+			if err != nil {
+				t.Fatalf("request %d: %v", i, err)
+			}
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("request %d: status %d, want %d", i, res.StatusCode, http.StatusOK)
+			}
+			notReturned("while serving requests")
+		}
+
+		// Let the fake clock run past every server timeout. Once the
+		// bubble settles after that, a Serve that hasn't returned is
+		// durably blocked and has nothing left that could wake it.
+		time.Sleep(serveBlockWindow)
+		notReturned("after serving requests and going idle")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := hs.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+
 		select {
 		case err := <-serveErr:
-			t.Fatalf("Serve returned %v %s, before Shutdown was called", err, when)
-		default:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve returned %v after Shutdown, want http.ErrServerClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not return within 2s after Shutdown")
 		}
-	}
-
-	// Each request takes a new connection through the accept loop, a TLS
-	// handshake and the HTTP/1.1 server, so Serve has to stay up through real
-	// traffic, not only an idle listener.
-	const requests = 5
-	for i := range requests {
-		res, err := client.Get(url)
-		if err != nil {
-			t.Fatalf("request %d: %v", i, err)
-		}
-		_, _ = io.Copy(io.Discard, res.Body)
-		res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			t.Fatalf("request %d: status %d, want %d", i, res.StatusCode, http.StatusOK)
-		}
-		notReturned("while serving requests")
-	}
-
-	// Nothing signals that Serve has not returned, so the last check is a
-	// bounded wait: it catches a Serve that returns on its own shortly after
-	// starting or after its last connection.
-	select {
-	case err := <-serveErr:
-		t.Fatalf("Serve returned %v after serving %d requests, before Shutdown was called", err, requests)
-	case <-time.After(serveBlockWindow):
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := hs.Shutdown(ctx); err != nil {
-		t.Errorf("Shutdown: %v", err)
-	}
-
-	select {
-	case err := <-serveErr:
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("Serve returned %v after Shutdown, want http.ErrServerClosed", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Serve did not return within 2s after Shutdown")
-	}
+	})
 }
 
-// newTLSServingSignalServer is newServingSignalServer over a real TLS
-// listener with a fresh self-signed certificate, so the test can send
-// requests through it. It returns the unstarted server, the channel that is
-// closed once Serve has started the accept loop, an HTTP/1.1 client that
-// trusts the server and uses a new connection for each request, and the
-// server's URL.
-func newTLSServingSignalServer(t *testing.T) (*howhttp.Server, <-chan struct{}, *http.Client, string) {
+// newTLSServingSignalServer is newServingSignalServer with TLS on the
+// memListener and a fresh self-signed certificate, so the test can send
+// requests through it. It returns the unstarted server, its memListener, an
+// HTTP/1.1 client that dials the memListener, trusts the server and uses a
+// new connection for each request, and the server's URL. It must be called
+// inside a synctest bubble, so the certificate is valid on the bubble's
+// clock.
+func newTLSServingSignalServer(t *testing.T) (*howhttp.Server, *memListener, *http.Client, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -346,20 +393,14 @@ func newTLSServingSignalServer(t *testing.T) (*howhttp.Server, <-chan struct{}, 
 		t.Fatalf("x509.ParseCertificate: %v", err)
 	}
 
-	nl, err := tls1274.Listen("tcp", "127.0.0.1:0", &tls1274.Config{
+	ml := newMemListener()
+	tl := tls1274.NewListener(ml, &tls1274.Config{
 		Certificates: []tls1274.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: key, Leaf: leaf}},
 		NextProtos:   []string{"http/1.1"},
 	})
+	hs, err := howhttp.NewServer(howhttp.NewListener(tl, new(expvar.Map).Init()), noopHandler)
 	if err != nil {
-		t.Fatalf("tls1274.Listen: %v", err)
-	}
-	li := &acceptSignalListener{
-		Listener: howhttp.NewListener(nl, new(expvar.Map).Init()),
-		entered:  make(chan struct{}),
-	}
-	hs, err := howhttp.NewServer(li, noopHandler)
-	if err != nil {
-		li.Close()
+		ml.Close()
 		t.Fatalf("howhttp.NewServer: %v", err)
 	}
 	t.Cleanup(func() { _ = hs.Close() })
@@ -369,12 +410,15 @@ func newTLSServingSignalServer(t *testing.T) (*howhttp.Server, <-chan struct{}, 
 	client := &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ml.dial(ctx)
+			},
 			TLSClientConfig:   &origtls.Config{RootCAs: roots, ServerName: "127.0.0.1"},
 			DisableKeepAlives: true,
 		},
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	return hs, li.entered, client, "https://" + li.Addr().String() + "/"
+	return hs, ml, client, "https://127.0.0.1/"
 }
 
 func TestServer_RegisterOnShutdown(t *testing.T) {
