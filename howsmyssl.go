@@ -320,11 +320,12 @@ func tlsMux(routeHost, redirectHost, acmeRedirectURL string, staticHandler http.
 
 		// We always disconnect folks after their request is done to ensure
 		// we don't keep our tls.Conn fork with it's extra large memory
-		// needs (including the `clientHelloMsg`) around for too long. This
-		// also helps prevent any TLS resumptions from happening and
-		// breaking our vuln detection. We do this on all requests to avoid
-		// races. This works on even HTTP/2 because the Go HTTP server will
-		// send a GOAWAY frame if it sees this header in the response.
+		// needs (including the `clientHelloMsg`) around for too long. It
+		// doesn't stop TLS resumption, which happens on a client's next
+		// connection: SessionTicketsDisabled in makeTLSConfig does that. We
+		// do this on all requests to avoid races. This works on even HTTP/2
+		// because the Go HTTP server will send a GOAWAY frame if it sees
+		// this header in the response.
 		w.Header().Set("Connection", "close")
 
 		gzippedM.ServeHTTP(w, r)
@@ -596,6 +597,13 @@ func makeTLSConfig(certPath, keyPath string) *tls.Config {
 		NextProtos:               []string{"h2", "http/1.1"},
 		PreferServerCipherSuites: true,
 		MinVersion:               tls.VersionTLS10,
+		// We resume no TLS sessions, at any version. The server hands out no
+		// session tickets and ignores the tickets and TLS 1.3 PSKs that
+		// clients offer, so every connection gets a full handshake and its
+		// report is built from that handshake alone. (There is no session ID
+		// cache to switch off: our crypto/tls fork keeps no sessions on the
+		// server and never puts a session ID of its own in a ServerHello.)
+		SessionTicketsDisabled: true,
 		CipherSuites: []uint16{
 			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
