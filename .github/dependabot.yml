@@ -5,6 +5,8 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 15
+    allow:
+      - dependency-type: "all"
     groups:
       otel:
         applies-to: version-updates
@@ -15,6 +17,20 @@ updates:
         applies-to: version-updates
         patterns:
           - "k8s.io/*"
+      indirect:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "cloud.google.com/go/logging"
+          - "github.com/dgryski/go-topk"
+          - "github.com/google/go-cmp"
+          - "github.com/zmap/zcrypto"
+          - "golang.org/x/crypto"
+          - "golang.org/x/net"
+          - "golang.org/x/oauth2"
+          - "golang.org/x/sys"
+          - "google.golang.org/api"
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
