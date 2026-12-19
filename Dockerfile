@@ -33,7 +33,8 @@ EXPOSE 10080 10443
 
 # TLS cert/key, the logging service account, and the allowlists file are mounted
 # at runtime (e.g. Kubernetes secrets/configmaps); none are baked into the image.
-# -acmeRedirect comes from the environment.
+# -acmeRedirect and -clientStatsInterval come from the environment; with
+# CLIENT_STATS_INTERVAL unset, the client counts stay off.
 ENTRYPOINT ["/bin/sh", "-c", "exec howsmyssl \
     -httpsAddr=:10443 \
     -httpAddr=:10080 \
@@ -43,5 +44,6 @@ ENTRYPOINT ["/bin/sh", "-c", "exec howsmyssl \
     -allowListsFile=/etc/howsmyssl-allowlists/allow_lists.json \
     -googAcctConf=/secrets/howsmyssl-logging-svc-account/howsmyssl-logging.json \
     -allowLogName=howsmyssl_allowance_checks \
+    -clientStatsInterval=${CLIENT_STATS_INTERVAL:-0} \
     -cert=/secrets/howsmyssl-tls/tls.crt \
     -key=/secrets/howsmyssl-tls/tls.key"]

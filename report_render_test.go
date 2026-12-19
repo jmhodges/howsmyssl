@@ -195,7 +195,7 @@ func TestReportHTMLForFlaggedClients(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest("GET", "/", nil)
-			b, status, contentType, err := renderHTML(r, tc.ci)
+			b, status, contentType, err := renderHTML(r, newConnReport(tc.ci))
 			if err != nil {
 				t.Fatalf("renderHTML: %s", err)
 			}
@@ -257,7 +257,7 @@ func TestReportJSONFlags(t *testing.T) {
 		t.Run(tc.key, func(t *testing.T) {
 			ci := &clientInfo{InsecureCipherSuites: map[string][]string{}}
 			tc.set(ci)
-			b, status, contentType, err := allowedRenderJSON(r, ci)
+			b, status, contentType, err := allowedRenderJSON(r, newConnReport(ci))
 			if err != nil {
 				t.Fatalf("allowedRenderJSON: %s", err)
 			}
@@ -290,7 +290,7 @@ func TestReportJSONFlags(t *testing.T) {
 			TLSVersion: "TLS 1.0",
 			Rating:     bad,
 		}
-		b, _, _, err := allowedRenderJSON(r, ci)
+		b, _, _, err := allowedRenderJSON(r, newConnReport(ci))
 		if err != nil {
 			t.Fatalf("allowedRenderJSON: %s", err)
 		}
@@ -327,7 +327,7 @@ func TestReportJSONPCallback(t *testing.T) {
 	}
 	renderers := []struct {
 		name        string
-		render      func(*http.Request, *clientInfo) ([]byte, int, string, error)
+		render      func(*http.Request, *connReport) ([]byte, int, string, error)
 		body        string
 		plainStatus int
 	}{
@@ -358,7 +358,7 @@ func TestReportJSONPCallback(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(rd.name+"/"+tc.name, func(t *testing.T) {
 				r := httptest.NewRequest("GET", "/a/check?"+url.Values{"callback": {tc.callback}}.Encode(), nil)
-				b, status, contentType, err := rd.render(r, ci)
+				b, status, contentType, err := rd.render(r, newConnReport(ci))
 				if err != nil {
 					t.Fatalf("render: %s", err)
 				}
