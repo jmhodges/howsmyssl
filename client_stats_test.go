@@ -1045,43 +1045,29 @@ func TestRunMain(t *testing.T) {
 	main()
 }
 
-// freeAddr returns a localhost address that nothing listened on a moment ago.
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		t.Fatalf("Listen: %s", err)
-	}
-	defer l.Close()
-	_, port, err := net.SplitHostPort(l.Addr().String())
-	if err != nil {
-		t.Fatalf("SplitHostPort: %s", err)
-	}
-	// By name, as the development certificate is for the name.
-	return net.JoinHostPort("localhost", port)
-}
-
 // mainProcess is the server's main, running in a child process.
 type mainProcess struct {
 	cmd            *exec.Cmd
-	url            string
 	stdout, stderr *lockedBuffer
 	done           chan error
 }
 
+// startMainProcess starts main with args. Every address is given with port
+// 0, so each listener gets its port from the kernel as main binds it, and no
+// two servers, of this test or of anything else on the machine, can be given
+// the same one.
 func startMainProcess(t *testing.T, args ...string) *mainProcess {
 	t.Helper()
-	httpsAddr := freeAddr(t)
 	args = append([]string{
 		"-test.run=^TestRunMain$",
-		"-httpsAddr=" + httpsAddr,
-		"-vhost=" + httpsAddr,
-		"-httpAddr=" + freeAddr(t),
-		"-adminAddr=" + freeAddr(t),
+		"-httpsAddr=localhost:0",
+		"-httpAddr=localhost:0",
+		"-adminAddr=localhost:0",
+		// The requests are made to this name, and main routes by it.
+		"-vhost=localhost",
 	}, args...)
 	mp := &mainProcess{
 		cmd:    exec.Command(os.Args[0], args...),
-		url:    "https://" + httpsAddr,
 		stdout: &lockedBuffer{},
 		stderr: &lockedBuffer{},
 		done:   make(chan error, 1),
@@ -1097,38 +1083,36 @@ func startMainProcess(t *testing.T, args ...string) *mainProcess {
 	return mp
 }
 
-// lostPort reports whether the server could not listen on one of the
-// addresses that freeAddr gave it, because something else took it first.
-func (mp *mainProcess) lostPort() bool {
-	return strings.Contains(mp.stderr.String(), "address already in use")
+// bootingLine is what main logs once it is listening, with the address its
+// HTTPS listener was given.
+var bootingLine = regexp.MustCompile(`Booting HTTPS on (\S+) and HTTP on `)
+
+// listeningHTTPSAddr waits for main to say that it is listening, and returns
+// the address its HTTPS listener was given.
+func (mp *mainProcess) listeningHTTPSAddr(t *testing.T) string {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if m := bootingLine.FindStringSubmatch(mp.stderr.String()); m != nil {
+			return m[1]
+		}
+		select {
+		case werr := <-mp.done:
+			t.Fatalf("the server exited before it listened: %v. stderr:\n%s", werr, mp.stderr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server never said where it listens. stderr:\n%s", mp.stderr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // exitedMain starts main with args and waits for it to exit by itself.
 func exitedMain(t *testing.T, args ...string) (*mainProcess, error) {
 	t.Helper()
-	for range 5 {
-		mp := startMainProcess(t, args...)
-		err := mp.wait(t)
-		if !mp.lostPort() {
-			return mp, err
-		}
-	}
-	t.Fatalf("no free ports for the server in 5 tries")
-	return nil, nil
-}
-
-// servedMain starts main with args, waits until it answers, asks it for n
-// reports, and then stops it the way a deploy does.
-func servedMain(t *testing.T, n int, args ...string) *mainProcess {
-	t.Helper()
-	for range 5 {
-		mp := startMainProcess(t, args...)
-		if mp.serve(t, n) {
-			return mp
-		}
-	}
-	t.Fatalf("no free ports for the server in 5 tries")
-	return nil
+	mp := startMainProcess(t, args...)
+	return mp, mp.wait(t)
 }
 
 // wait returns how the process ended.
@@ -1143,38 +1127,34 @@ func (mp *mainProcess) wait(t *testing.T) error {
 	}
 }
 
-// serve is servedMain for a server that is already started. It returns false
-// if the server lost one of its ports before it answered.
-func (mp *mainProcess) serve(t *testing.T, n int) bool {
+// servedMain starts main with args, asks it for n reports once it is
+// listening, and then stops it the way a deploy does.
+func servedMain(t *testing.T, n int, args ...string) *mainProcess {
 	t.Helper()
+	mp := startMainProcess(t, args...)
+	addr := mp.listeningHTTPSAddr(t)
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("SplitHostPort of the server's HTTPS address: %s", err)
+	}
 	pool := x509.NewCertPool()
 	pool.AddCert(rootCA)
+	dialer := &net.Dialer{}
 	c := &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &stdtls.Config{RootCAs: pool}},
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &stdtls.Config{RootCAs: pool},
+			// Whatever else the name localhost resolves to, talk only to
+			// the socket that this server bound.
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, addr)
+			},
+		},
 	}
-	deadline := time.Now().Add(60 * time.Second)
-	for {
-		select {
-		case werr := <-mp.done:
-			if mp.lostPort() {
-				return false
-			}
-			t.Fatalf("the server exited before it answered: %v. stderr:\n%s", werr, mp.stderr)
-		default:
-		}
-		resp, err := c.Get(mp.url + "/healthcheck")
-		if err == nil {
-			resp.Body.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the server never answered: %s. stderr:\n%s", err, mp.stderr)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	// By name, as the development certificate is for the name.
+	url := "https://" + net.JoinHostPort("localhost", port)
 	for range n {
-		statsGet(t, c, mp.url+"/a/check", nil)
+		statsGet(t, c, url+"/a/check", nil)
 	}
 	if err := mp.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("stopping the server: %s", err)
@@ -1182,7 +1162,7 @@ func (mp *mainProcess) serve(t *testing.T, n int) bool {
 	if err := mp.wait(t); err != nil {
 		t.Fatalf("want the server to stop cleanly, got %v. stderr:\n%s", err, mp.stderr)
 	}
-	return true
+	return mp
 }
 
 // What main does with the flag, on the real server in a process of its own:
