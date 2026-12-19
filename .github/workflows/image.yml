@@ -50,7 +50,7 @@ jobs:
         run: docker build -t "$IMAGE" .
 
       # Started the way k8s/deployment.yaml starts it: the image's own
-      # command, user and ports, the same environment variable, and files
+      # command, user and ports, the same environment variables, and files
       # mounted at the same paths. Two things differ. The certificate is the
       # development one from config/, and -googAcctConf is cut from the
       # command, because the server pings Google Cloud Logging at boot and
@@ -68,6 +68,11 @@ jobs:
             echo "found no ACME_REDIRECT_URL in k8s/deployment.yaml"
             exit 1
           fi
+          client_stats_interval=$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "CLIENT_STATS_INTERVAL") | .value' k8s/deployment.yaml)
+          if [ -z "$client_stats_interval" ]; then
+            echo "found no CLIENT_STATS_INTERVAL in k8s/deployment.yaml"
+            exit 1
+          fi
 
           # The ENTRYPOINT is ["/bin/sh", "-c", "exec howsmyssl ..."].
           command=$(docker inspect --format '{{index .Config.Entrypoint 2}}' "$IMAGE" | sed -E 's/ +-googAcctConf=[^ ]+//')
@@ -79,6 +84,7 @@ jobs:
 
           docker run --detach --name "$CONTAINER" \
             --env ACME_REDIRECT_URL="$acme_redirect_url" \
+            --env CLIENT_STATS_INTERVAL="$client_stats_interval" \
             --publish 127.0.0.1:10080:10080 \
             --publish 127.0.0.1:10443:10443 \
             --volume "$MOUNTS/tls:/secrets/howsmyssl-tls:ro" \
@@ -124,6 +130,25 @@ jobs:
           # first match and makes curl fail on its closed pipe.
           get / | grep --count "Your SSL client is"
           get /s/about.html | grep --count "</html>"
+
+      # The counts are written each CLIENT_STATS_INTERVAL (5m in production),
+      # longer than this job should wait, and at shutdown, once a window holds
+      # 100 reports. So ask for 100 more and stop the container the way
+      # Kubernetes does, with SIGTERM, and look for the totals line of the
+      # shutdown write.
+      - name: Check that the client counts are written
+        run: |
+          for _ in $(seq 1 100); do
+            curl --fail --silent --show-error --max-time 10 --output /dev/null \
+              --cacert config/development_ca_cert.pem \
+              --header "Host: $VHOST" \
+              https://localhost:10443/a/check
+          done
+          docker stop -t 30 "$CONTAINER"
+          if ! docker logs "$CONTAINER" 2>/dev/null | grep 'clientStats.kind=total'; then
+            echo "the container wrote no clientStats totals line at shutdown"
+            exit 1
+          fi
 
       - name: Print the container's log
         if: always()

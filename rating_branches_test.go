@@ -78,11 +78,11 @@ func TestRatingBranchInsecureSuiteReasons(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// ForceSuites makes the zcrypto/tls client offer a suite it
-			// doesn't implement, ahead of its own TLS 1.3 ones. At TLS 1.3
+			// doesn't implement, ahead of the TLS 1.3 ones. At TLS 1.3
 			// and with a post-quantum group, the second suite is the only
 			// thing wrong with the client.
 			clientConf := &ztls.Config{
-				CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
 				ForceSuites:      true,
 				CurvePreferences: postQuantumTestGroups(),
 			}
@@ -111,7 +111,7 @@ func TestRatingBranchInsecureSuiteReasons(t *testing.T) {
 	// that makes each of the ratings above.
 	t.Run("StrongSuiteAlone", func(t *testing.T) {
 		clientConf := &ztls.Config{
-			CipherSuites:     []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305},
+			CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305),
 			ForceSuites:      true,
 			CurvePreferences: postQuantumTestGroups(),
 		}
@@ -129,10 +129,10 @@ func TestRatingBranchInsecureSuiteReasons(t *testing.T) {
 // be taken for ephemeral DH ("DHE_").
 //
 // A handshake without an ephemeral key exchange is TLS 1.2 or older, which
-// is Bad for its version. The only client whose rating the missing ephemeral
-// keys still decide is one that lists a draft of TLS 1.3 in
-// supported_versions: the server finishes TLS 1.2 with it, and the report
-// goes by the draft.
+// is Bad for its version, so no client's rating is decided by its missing
+// ephemeral keys. The handshake here is real and shows the finding; the
+// rating that the finding would decide is read from its state edited by hand
+// to say TLS 1.3 (reportAsIfTLS13), which no handshake produces.
 func TestRatingBranchEphemeralKeys(t *testing.T) {
 	const (
 		x25519MLKEM768 = 0x11ec
@@ -160,19 +160,19 @@ func TestRatingBranchEphemeralKeys(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// The server takes the static RSA suite when it's the only one
 			// both sides have. The post-quantum group is listed so that
-			// the key exchange alone decides between Improvable and okay.
+			// the key exchange alone decides between Improvable and okay
+			// once the version is out of the way.
 			c := connectBranchHello(t, branchHello{
-				suites:            tc.suites,
-				compression:       []uint8{0},
-				supportedVersions: []uint16{versionTLS13Draft28, tls.VersionTLS12},
-				groups:            []uint16{x25519MLKEM768, uint16(ztls.X25519)},
+				suites:      tc.suites,
+				compression: []uint8{0},
+				groups:      []uint16{x25519MLKEM768, uint16(ztls.X25519)},
 			})
-			if got := c.ConnectionState().Version; got != tls.VersionTLS12 {
-				t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS12, got)
+			st := c.ConnectionState()
+			if st.Version != tls.VersionTLS12 {
+				t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS12, st.Version)
 			}
 			ci := pullClientInfo(c)
 			t.Logf("%#v", ci)
-			wantTLS13WithPostQuantum(t, ci)
 
 			if len(ci.GivenCipherSuites) != len(tc.suites) {
 				t.Fatalf("GivenCipherSuites: want %d of them, got %v", len(tc.suites), ci.GivenCipherSuites)
@@ -183,11 +183,33 @@ func TestRatingBranchEphemeralKeys(t *testing.T) {
 			if len(ci.InsecureCipherSuites) != 0 {
 				t.Errorf("InsecureCipherSuites: want none, got %v", ci.InsecureCipherSuites)
 			}
-			if ci.Rating != tc.wantRating {
-				t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
+			if ci.Rating != bad {
+				t.Errorf("Rating at TLS 1.2: want %s, got %s", bad, ci.Rating)
+			}
+
+			spared := reportAsIfTLS13(st)
+			wantTLS13WithPostQuantum(t, spared)
+			if spared.EphemeralKeysSupported != tc.wantEphemeral {
+				t.Errorf("EphemeralKeysSupported, as if at TLS 1.3: want %t, got %t", tc.wantEphemeral, spared.EphemeralKeysSupported)
+			}
+			if spared.Rating != tc.wantRating {
+				t.Errorf("Rating, as if at TLS 1.3: want %s, got %s", tc.wantRating, spared.Rating)
 			}
 		})
 	}
+}
+
+// reportAsIfTLS13 is the report of a connection state edited by hand: that of
+// a finished handshake with its version set to TLS 1.3. It is not a real
+// handshake. A client is rated by the version it negotiated, and TLS 1.2 and
+// older are Bad for that alone. Only such clients can lack ephemeral keys or
+// list a compression method: every TLS 1.3 handshake has the first, and the
+// server refuses a TLS 1.3 ClientHello with the second. So no handshake shows
+// either rule deciding a rating by itself, and the tests of those two rules
+// take the state of a real TLS 1.2 handshake and spare it its version.
+func reportAsIfTLS13(st tls.ConnectionState) *clientInfo {
+	st.Version = tls.VersionTLS13
+	return clientInfoFromState(st)
 }
 
 // TLS 1.0 is Bad for its version alone. The BEAST finding has two outcomes
@@ -200,12 +222,7 @@ func TestRatingBranchTLS10(t *testing.T) {
 		// compresses nothing and lists a post-quantum group: only the
 		// version is left to make it Bad. Its one suite has no ephemeral
 		// key exchange, which alone would make it Improvable.
-		clientConf := &ztls.Config{
-			MinVersion:       ztls.VersionTLS10,
-			MaxVersion:       ztls.VersionTLS10,
-			CipherSuites:     []uint16{ztls.TLS_RSA_WITH_AES_128_CBC_SHA},
-			CurvePreferences: postQuantumTestGroups(),
-		}
+		clientConf := fxOldTLSPQConfig([]uint16{ztls.VersionTLS10}, ztls.TLS_RSA_WITH_AES_128_CBC_SHA)
 		c := connectZtls(t, clientConf)
 		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
@@ -294,49 +311,10 @@ func TestRatingBranchTLS10(t *testing.T) {
 	})
 }
 
-// A client open to BEAST is Bad for that alone. Every such client is at TLS
-// 1.0, and Bad for its version too, so a handshake can't show the rule by
-// itself. This takes the report of a real TLS 1.0 handshake and gives it what
-// would spare it the other rules: a draft of TLS 1.3 in supported_versions,
-// which the report's version goes by, and a post-quantum group.
-func TestRatingBranchBEASTAlone(t *testing.T) {
-	clientConf := &tls.Config{
-		MinVersion:   tls.VersionTLS10,
-		MaxVersion:   tls.VersionTLS10,
-		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
-	}
-	st := connect(t, clientConf).ConnectionState()
-	if st.Version != tls.VersionTLS10 {
-		t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS10, st.Version)
-	}
-	st.SupportedVersions = []uint16{versionTLS13Draft28, tls.VersionTLS10}
-	st.SupportedCurves = []tls.CurveID{0x11ec, tls.X25519} // X25519MLKEM768 first
-
-	ci := clientInfoFromState(st)
-	t.Logf("%#v", ci)
-	wantTLS13WithPostQuantum(t, ci)
-	if !ci.EphemeralKeysSupported || ci.TLSCompressionSupported || ci.UnknownCipherSuiteSupported || len(ci.InsecureCipherSuites) != 0 {
-		t.Fatalf("want nothing but BEAST that rates below okay, got %#v", ci)
-	}
-	if !ci.BEASTVuln {
-		t.Fatalf("BEASTVuln: want true, got false")
-	}
-	if ci.Rating != bad {
-		t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
-	}
-
-	// The same report from a client seen to split its records is okay,
-	// which shows that BEAST is what made the one above Bad.
-	st.AbleToDetectNMinusOneSplitting = true
-	st.NMinusOneRecordSplittingDetected = true
-	ci = clientInfoFromState(st)
-	if ci.BEASTVuln {
-		t.Fatalf("BEASTVuln with record splitting seen: want false, got true")
-	}
-	if ci.Rating != okay {
-		t.Errorf("Rating with record splitting seen: want %s, got %s", okay, ci.Rating)
-	}
-}
+// No test here shows a client that is Bad for BEAST alone, because there is
+// none: the finding needs a TLS 1.0 handshake, and a client is rated by the
+// version it negotiated, which makes it Bad already. The four cases above pin
+// the finding itself.
 
 // A named group that allNamedGroups doesn't have is shown by its number, and
 // doesn't count as post-quantum.
@@ -432,9 +410,10 @@ func connectBranchHello(t *testing.T, h branchHello) *tls.Conn {
 // else it does well.
 //
 // The server refuses a TLS 1.3 handshake that lists one, and TLS 1.2 is Bad
-// for its version. So that compression alone decides the rating, this client
-// lists a post-quantum group and a draft of TLS 1.3 in supported_versions:
-// the server finishes TLS 1.2 with it, and the report goes by the draft.
+// for its version, so no client's rating is decided by compression. The
+// handshake here is real and shows the finding; the rating that the finding
+// would decide is read from its state edited by hand to say TLS 1.3
+// (reportAsIfTLS13), which no handshake produces.
 func TestRatingBranchTLSCompression(t *testing.T) {
 	const x25519MLKEM768 = 0x11ec
 	suites := []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305}
@@ -453,34 +432,43 @@ func TestRatingBranchTLSCompression(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := connectBranchHello(t, branchHello{
-				suites:            suites,
-				compression:       tc.compression,
-				supportedVersions: []uint16{versionTLS13Draft28, tls.VersionTLS12},
-				groups:            []uint16{x25519MLKEM768, uint16(ztls.X25519)},
+				suites:      suites,
+				compression: tc.compression,
+				groups:      []uint16{x25519MLKEM768, uint16(ztls.X25519)},
 			})
-			if got := c.ConnectionState().Version; got != tls.VersionTLS12 {
-				t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS12, got)
+			st := c.ConnectionState()
+			if st.Version != tls.VersionTLS12 {
+				t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS12, st.Version)
 			}
 			ci := pullClientInfo(c)
 			t.Logf("%#v", ci)
-			wantTLS13WithPostQuantum(t, ci)
 
 			if ci.TLSCompressionSupported != tc.wantCompression {
 				t.Errorf("TLSCompressionSupported: want %t, got %t", tc.wantCompression, ci.TLSCompressionSupported)
 			}
-			if ci.UnknownCipherSuiteSupported || ci.BEASTVuln || len(ci.InsecureCipherSuites) != 0 {
-				t.Errorf("want nothing else that rates Bad, got %#v", ci)
+			if ci.Rating != bad {
+				t.Errorf("Rating at TLS 1.2: want %s, got %s", bad, ci.Rating)
 			}
-			if ci.Rating != tc.wantRating {
-				t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
+
+			spared := reportAsIfTLS13(st)
+			wantTLS13WithPostQuantum(t, spared)
+			if spared.TLSCompressionSupported != tc.wantCompression {
+				t.Errorf("TLSCompressionSupported, as if at TLS 1.3: want %t, got %t", tc.wantCompression, spared.TLSCompressionSupported)
+			}
+			if !spared.EphemeralKeysSupported || spared.UnknownCipherSuiteSupported || spared.BEASTVuln || len(spared.InsecureCipherSuites) != 0 {
+				t.Errorf("want nothing else that rates below okay, got %#v", spared)
+			}
+			if spared.Rating != tc.wantRating {
+				t.Errorf("Rating, as if at TLS 1.3: want %s, got %s", tc.wantRating, spared.Rating)
 			}
 		})
 	}
 }
 
-// The supported_versions extension is read for a version above the one that
-// was negotiated. Values that are no version howsmyssl knows, like RFC 8701's
-// GREASE ones, must be passed over however large they are.
+// The supported_versions extension is not read for the client's version: the
+// report and the rating go by the version that was negotiated, whatever the
+// list holds. That goes for values that are no version howsmyssl knows, like
+// RFC 8701's GREASE ones, and for the drafts of TLS 1.3.
 func TestRatingBranchSupportedVersions(t *testing.T) {
 	const (
 		greaseVersion  = 0x8A8A
@@ -498,9 +486,9 @@ func TestRatingBranchSupportedVersions(t *testing.T) {
 		{"TLS12AndOlder", []uint16{tls.VersionTLS12, tls.VersionTLS11, tls.VersionTLS10}, "TLS 1.2", bad},
 		{"GREASEFirst", []uint16{greaseVersion, tls.VersionTLS12}, "TLS 1.2", bad},
 		{"GREASELast", []uint16{tls.VersionTLS12, greaseVersion}, "TLS 1.2", bad},
-		// A draft of TLS 1.3 is a version howsmyssl knows, and is above
-		// the TLS 1.2 that the server finishes with such a client.
-		{"TLS13Draft", []uint16{versionTLS13Draft28, tls.VersionTLS12}, "TLS 1.3", okay},
+		// A draft of TLS 1.3 is no TLS 1.3: the server finishes TLS 1.2
+		// with such a client. draft_versions_test.go has more of these.
+		{"TLS13Draft", []uint16{versionTLS13Draft28, tls.VersionTLS12}, "TLS 1.2", bad},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -522,8 +510,11 @@ func TestRatingBranchSupportedVersions(t *testing.T) {
 				t.Fatalf("PostQuantumKeyAgreement: want true, got false")
 			}
 			// The rating goes by the same version: TLS 1.2 and older are
-			// Bad. The client lists a post-quantum group, so nothing
-			// else makes it Bad.
+			// Bad. The client lists a post-quantum group and an ECDHE
+			// suite, so nothing else makes it Bad.
+			if !ci.EphemeralKeysSupported || ci.TLSCompressionSupported || ci.UnknownCipherSuiteSupported || ci.BEASTVuln || len(ci.InsecureCipherSuites) != 0 {
+				t.Fatalf("want nothing but the TLS version that rates below okay, got %#v", ci)
+			}
 			if ci.Rating != tc.wantRating {
 				t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
 			}
