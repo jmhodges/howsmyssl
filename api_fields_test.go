@@ -786,18 +786,22 @@ func (c *apiFieldConn) waitForEnd(t *testing.T, stuck *bool) {
 
 // apiFieldWantHeaders checks the whole set of headers an answer from the
 // page or the API carries, and nothing more: the CORS header with "*", for
-// every site, its content type, HSTS, Vary for gzip, "Connection: close"
-// over HTTP/1.1 (HTTP/2 has no such header, and waitForEnd checks the GOAWAY
-// the server sends in its place), and a Content-Length that
-// is the body's length. contentLength is -1 for a gzipped answer, which
-// carries Content-Encoding instead and leaves Content-Length to net/http.
+// every site, "Cache-Control: no-store", since the answer describes the one
+// connection it was sent on, its content type, "X-Content-Type-Options:
+// nosniff", HSTS, Vary for gzip, "Connection: close" over HTTP/1.1 (HTTP/2
+// has no such header, and waitForEnd checks the GOAWAY the server sends in
+// its place), and a Content-Length that is the body's length. contentLength
+// is -1 for a gzipped answer, which carries Content-Encoding instead and
+// leaves Content-Length to net/http.
 func apiFieldWantHeaders(t *testing.T, resp *http.Response, contentType string, contentLength int, rawBody []byte) {
 	t.Helper()
 	want := http.Header{
 		"Access-Control-Allow-Origin": {"*"},
+		"Cache-Control":               {"no-store"},
 		"Content-Type":                {contentType},
 		"Strict-Transport-Security":   {apiFieldHSTS},
 		"Vary":                        {"Accept-Encoding"},
+		"X-Content-Type-Options":      {"nosniff"},
 	}
 	// net/http's client takes "Connection: close" out of the headers and
 	// sets Close.
@@ -1165,9 +1169,9 @@ func TestAPIFieldHeadersOnALargeJSONAnswer(t *testing.T) {
 }
 
 // When the server can't build a report, the page and the API answer 500
-// with the same CORS, HSTS, Vary and Connection headers and a plain text
-// type. A request with no TLS connection behind it, as here, is such a
-// case.
+// with the same CORS, Cache-Control, nosniff, HSTS, Vary and Connection
+// headers and a plain text type. A request with no TLS connection behind
+// it, as here, is such a case.
 func TestAPIFieldHeadersOnAFailedAnswer(t *testing.T) {
 	index = loadIndex()
 	stats := newStatusStats(new(expvar.Map).Init())
@@ -1189,10 +1193,12 @@ func TestAPIFieldHeadersOnAFailedAnswer(t *testing.T) {
 			}
 			want := http.Header{
 				"Access-Control-Allow-Origin": {"*"},
+				"Cache-Control":               {"no-store"},
 				"Connection":                  {"close"},
 				"Content-Type":                {"text/plain"},
 				"Strict-Transport-Security":   {apiFieldHSTS},
 				"Vary":                        {"Accept-Encoding"},
+				"X-Content-Type-Options":      {"nosniff"},
 			}
 			if diff := cmp.Diff(want, w.Header()); diff != "" {
 				t.Errorf("headers (-want +got):\n%s", diff)
