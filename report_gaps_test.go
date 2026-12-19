@@ -59,7 +59,9 @@ func TestSweet32FlagsEvery3DESSuiteOfARun(t *testing.T) {
 // pick: a client sends 0 for psk_ke and 1 for psk_dhe_ke, and no other number
 // is a way to use a session ticket. TestSessionTicketsSupported writes each
 // mode by the server's own name for it, so it passes whatever number the
-// name stands for.
+// name stands for. A mode counts wherever it stands in the list: a client
+// that puts a made-up number last, as RFC 8701 lets it, still takes session
+// tickets by the mode before it.
 func TestSessionTicketPSKModeNumbers(t *testing.T) {
 	st := connect(t, &tls.Config{MinVersion: tls.VersionTLS13}).ConnectionState()
 	if st.Version != tls.VersionTLS13 {
@@ -78,6 +80,10 @@ func TestSessionTicketPSKModeNumbers(t *testing.T) {
 		{"2, which is no mode", []uint8{2}, false},
 		{"0x0B, a GREASE value", []uint8{0x0B}, false},
 		{"2 then 0", []uint8{2, 0}, true},
+		{"0 then 2", []uint8{0, 2}, true},
+		{"1 then 0x0B", []uint8{1, 0x0B}, true},
+		{"0x0B, 1, then 0x2A", []uint8{0x0B, 1, 0x2A}, true},
+		{"2 then 0x0B, neither a mode", []uint8{2, 0x0B}, false},
 		{"no modes", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,6 +186,8 @@ func TestSweet32FlagsA3DESSuiteAheadOfIDEA(t *testing.T) {
 // wherever they like, and those can't be used on the connection that 3DES
 // would be. A real suite after the TLS 1.3 one still makes the 3DES suite
 // more than a last resort. With no real suite after it, it stays unflagged.
+// The same holds for a run of 3DES suites: the TLS 1.3 suite drops none of
+// them from the look, so a real suite after it has the whole run flagged.
 func TestSweet32LooksPastATLS13SuiteAfter3DES(t *testing.T) {
 	const reason = "uses 3DES which is vulnerable to the Sweet32 attack but was not configured as a fallback in the ciphersuite order"
 	tests := []struct {
@@ -196,6 +204,15 @@ func TestSweet32LooksPastATLS13SuiteAfter3DES(t *testing.T) {
 			"3DES, then only a TLS 1.3 suite",
 			[]uint16{0xCCA8, 0x000A, 0x1301},
 			map[string][]string{},
+		},
+		{
+			"three 3DES suites, a TLS 1.3 suite, then a real suite",
+			[]uint16{0xCCA8, 0xC012, 0x0016, 0x000A, 0x1301, 0xC013},
+			map[string][]string{
+				"TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA": {reason},
+				"TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA":   {reason},
+				"TLS_RSA_WITH_3DES_EDE_CBC_SHA":       {reason},
+			},
 		},
 	}
 	for _, tc := range tests {
