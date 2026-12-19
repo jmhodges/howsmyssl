@@ -212,6 +212,10 @@ func (oa *originAllower) countRequest(entry *apiLogEntry, r *http.Request, remot
 	}
 }
 
+// maxDomainLength is the longest a domain name can be when written out, by
+// RFC 1035's limit of 255 bytes on the wire. An IP address is shorter.
+const maxDomainLength = 253
+
 func effectiveDomain(str string) (string, string, error) {
 	if str == "localhost" {
 		return "localhost", "localhost", nil
@@ -231,6 +235,9 @@ func effectiveDomain(str string) (string, string, error) {
 		// An IPv6 address with no port after it, as in "http://[::1]/".
 		// SplitHostPort only takes the brackets off when there is a port.
 		host = host[1 : len(host)-1]
+	}
+	if len(host) > maxDomainLength {
+		return "", "", fmt.Errorf("host of %d bytes is too long to be a domain", len(host))
 	}
 	if ip, ok := canonicalIP(host); ok {
 		return ip, ip, nil

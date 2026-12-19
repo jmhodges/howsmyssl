@@ -58,6 +58,11 @@ var cbcSuites = map[uint16]bool{
 	0x0044: true,
 	0x0045: true,
 	0x0046: true,
+	// Not in the registry: the 56-bit export suites of
+	// draft-ietf-tls-56-bit-ciphersuites, which allCipherSuites names.
+	0x0061: true,
+	0x0062: true,
+	0x0063: true,
 	0x0067: true,
 	0x0068: true,
 	0x0069: true,
