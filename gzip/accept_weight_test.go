@@ -8,7 +8,9 @@ import (
 
 // A q value that can't be read as a number counts as no q value at all, so
 // the coding it stands beside is wanted. TestAcceptEncodingWeights gives every
-// coding a weight that is a number, or none.
+// coding a weight that is a number, or none. A weight is read whole or not at
+// all: one that starts as a number and goes on as something else is no number,
+// and its leading digits don't count, so "q=0x" refuses nothing.
 func TestAcceptEncodingUnreadableWeightIsWanted(t *testing.T) {
 	const body = "This is the body"
 	h := GZIPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -24,6 +26,10 @@ func TestAcceptEncodingUnreadableWeightIsWanted(t *testing.T) {
 		{"gzip;q=", true},
 		{"deflate, gzip;q=0.5x", true},
 		{"br, *;q=one", true},
+		{"gzip;q=0x", true},
+		{"gzip;q=0.0x", true},
+		{"gzip; q=0abc", true},
+		{"br, *;q=0x", true},
 
 		{"gzip;q=0", false},
 		{"gzip;q=abc;q=0", true},
