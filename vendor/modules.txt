@@ -52,7 +52,7 @@ github.com/cloudflare/circl/pke/kyber/internal/common/params
 github.com/cloudflare/circl/pke/kyber/kyber512
 github.com/cloudflare/circl/pke/kyber/kyber512/internal
 github.com/cloudflare/circl/simd/keccakf1600
-# github.com/dgryski/go-sip13 v0.0.0-20190329191031-25c5027a8c7b
+# github.com/dgryski/go-sip13 v0.0.0-20200911182023-62edffca9245
 ## explicit
 github.com/dgryski/go-sip13
 # github.com/dgryski/go-topk v0.0.0-20191119021947-593b4f2374c9
