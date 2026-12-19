@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package otelgrpc // import "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+package otelgrpc
 
 import (
 	"context"
@@ -12,11 +12,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
-	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
-	"go.opentelemetry.io/otel/semconv/v1.40.0/rpcconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/rpcconv"
 	"go.opentelemetry.io/otel/trace"
+
 	grpc_codes "google.golang.org/grpc/codes"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
@@ -24,6 +24,11 @@ import (
 )
 
 type gRPCContextKey struct{}
+
+// dialTargetContextKey carries the dial target seeded by client interceptors
+// so the stats handler can use the hostname for server.address instead of the
+// post-DNS IP from RemoteAddr.
+type dialTargetContextKey struct{}
 
 type gRPCContext struct {
 	metricAttrs []attribute.KeyValue
@@ -59,11 +64,15 @@ func NewServerHandler(opts ...Option) stats.Handler {
 	)
 
 	var err error
+
 	h.duration, err = rpcconv.NewServerCallDuration(
 		meter,
 		metric.WithExplicitBucketBoundaries(
-			0.005, 0.01, 0.025, 0.05, 0.075, 0.1,
-			0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10,
+			0, 0.00001, 0.00005, 0.0001, 0.0003, 0.0006, 0.0008,
+			0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.008, 0.01,
+			0.013, 0.016, 0.02, 0.025, 0.03, 0.04, 0.05, 0.065,
+			0.08, 0.1, 0.13, 0.16, 0.2, 0.25, 0.3, 0.4, 0.5,
+			0.65, 0.8, 1, 2, 5, 10, 20, 50, 100,
 		),
 	)
 	if err != nil {
@@ -86,7 +95,10 @@ func (*serverHandler) HandleConn(context.Context, stats.ConnStats) {
 func (h *serverHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	ctx = extract(ctx, h.Propagators)
 
-	name, attrs := internal.ParseFullMethod(info.FullMethodName)
+	var name string
+	var attrs []attribute.KeyValue
+
+	name, attrs = internal.ParseFullMethod(info.FullMethodName)
 	attrs = append(attrs, semconv.RPCSystemNameGRPC)
 
 	record := true
@@ -95,9 +107,11 @@ func (h *serverHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) cont
 	}
 
 	if record {
-		// Make a new slice to avoid aliasing into the same attrs slice used by metrics.
-		spanAttributes := make([]attribute.KeyValue, 0, len(attrs)+len(h.SpanAttributes))
-		spanAttributes = append(append(spanAttributes, attrs...), h.SpanAttributes...)
+		spanAttributes := attrs
+		if len(h.SpanAttributes) > 0 {
+			spanAttributes = make([]attribute.KeyValue, 0, len(attrs)+len(h.SpanAttributes))
+			spanAttributes = append(append(spanAttributes, attrs...), h.SpanAttributes...)
+		}
 		opts := []trace.SpanStartOption{
 			trace.WithSpanKind(h.SpanKind),
 			trace.WithAttributes(spanAttributes...),
@@ -116,8 +130,16 @@ func (h *serverHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) cont
 		)
 	}
 
+	var metricAttrs []attribute.KeyValue
+	if len(h.MetricAttributes) == 0 {
+		metricAttrs = attrs
+	} else {
+		metricAttrs = make([]attribute.KeyValue, 0, len(attrs)+len(h.MetricAttributes))
+		metricAttrs = append(append(metricAttrs, attrs...), h.MetricAttributes...)
+	}
+
 	gctx := gRPCContext{
-		metricAttrs: append(attrs, h.MetricAttributes...),
+		metricAttrs: metricAttrs,
 		record:      record,
 	}
 
@@ -131,12 +153,7 @@ func (h *serverHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) cont
 
 // HandleRPC processes the RPC stats.
 func (h *serverHandler) HandleRPC(ctx context.Context, rs stats.RPCStats) {
-	h.handleRPC(
-		ctx,
-		rs,
-		h.duration.Inst(),
-		serverStatus,
-	)
+	h.handleRPC(ctx, rs, h.duration.Inst(), serverStatus)
 }
 
 type clientHandler struct {
@@ -168,11 +185,15 @@ func NewClientHandler(opts ...Option) stats.Handler {
 	)
 
 	var err error
+
 	h.duration, err = rpcconv.NewClientCallDuration(
 		meter,
 		metric.WithExplicitBucketBoundaries(
-			0.005, 0.01, 0.025, 0.05, 0.075, 0.1,
-			0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10,
+			0, 0.00001, 0.00005, 0.0001, 0.0003, 0.0006, 0.0008,
+			0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.008, 0.01,
+			0.013, 0.016, 0.02, 0.025, 0.03, 0.04, 0.05, 0.065,
+			0.08, 0.1, 0.13, 0.16, 0.2, 0.25, 0.3, 0.4, 0.5,
+			0.65, 0.8, 1, 2, 5, 10, 20, 50, 100,
 		),
 	)
 	if err != nil {
@@ -184,7 +205,10 @@ func NewClientHandler(opts ...Option) stats.Handler {
 
 // TagRPC can attach some information to the given context.
 func (h *clientHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
-	name, attrs := internal.ParseFullMethod(info.FullMethodName)
+	var name string
+	var attrs []attribute.KeyValue
+
+	name, attrs = internal.ParseFullMethod(info.FullMethodName)
 	attrs = append(attrs, semconv.RPCSystemNameGRPC)
 
 	record := true
@@ -193,9 +217,11 @@ func (h *clientHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) cont
 	}
 
 	if record {
-		// Make a new slice to avoid aliasing into the same attrs slice used by metrics.
-		spanAttributes := make([]attribute.KeyValue, 0, len(attrs)+len(h.SpanAttributes))
-		spanAttributes = append(append(spanAttributes, attrs...), h.SpanAttributes...)
+		spanAttributes := attrs
+		if len(h.SpanAttributes) > 0 {
+			spanAttributes = make([]attribute.KeyValue, 0, len(attrs)+len(h.SpanAttributes))
+			spanAttributes = append(append(spanAttributes, attrs...), h.SpanAttributes...)
+		}
 		ctx, _ = h.tracer.Start(
 			ctx,
 			name,
@@ -204,8 +230,16 @@ func (h *clientHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) cont
 		)
 	}
 
+	var metricAttrs []attribute.KeyValue
+	if len(h.MetricAttributes) == 0 {
+		metricAttrs = attrs
+	} else {
+		metricAttrs = make([]attribute.KeyValue, 0, len(attrs)+len(h.MetricAttributes))
+		metricAttrs = append(append(metricAttrs, attrs...), h.MetricAttributes...)
+	}
+
 	gctx := gRPCContext{
-		metricAttrs: append(attrs, h.MetricAttributes...),
+		metricAttrs: metricAttrs,
 		record:      record,
 	}
 
@@ -239,7 +273,7 @@ func (*clientHandler) HandleConn(context.Context, stats.ConnStats) {
 	// no-op
 }
 
-func (*config) handleRPC(
+func (c *config) handleRPC(
 	ctx context.Context,
 	rs stats.RPCStats,
 	duration metric.Float64Histogram,
@@ -254,13 +288,39 @@ func (*config) handleRPC(
 
 	switch rs := rs.(type) {
 	case *stats.Begin:
+		// Set server.address early from the dial target when available.
+		if rs.Client {
+			if target, ok := ctx.Value(dialTargetContextKey{}).(string); ok && target != "" {
+				attrs := serverAddrAttrsFromCanonicalTarget(target)
+				if span.IsRecording() {
+					span.SetAttributes(attrs...)
+				}
+				if gctx != nil {
+					gctx.metricAttrs = append(gctx.metricAttrs, attrs...)
+				}
+			}
+		}
 	case *stats.InPayload:
+	case *stats.InHeader:
+		if !rs.Client && rs.LocalAddr != nil {
+			if span.IsRecording() {
+				span.SetAttributes(serverAddrAttrs(rs.LocalAddr.String())...)
+			}
+			// TODO: add server.address and server.port to metrics once the API supports opt-in attributes.
+		}
 	case *stats.OutPayload:
 	case *stats.OutTrailer:
 	case *stats.OutHeader:
-		if span.IsRecording() {
-			if p, ok := peer.FromContext(ctx); ok {
-				span.SetAttributes(serverAddrAttrs(p.Addr.String())...)
+		// Only use the resolved IP from RemoteAddr when no dial target was seeded.
+		if rs.Client && rs.RemoteAddr != nil && (span.IsRecording() || gctx != nil) {
+			if target, ok := ctx.Value(dialTargetContextKey{}).(string); !ok || target == "" {
+				attrs := serverAddrAttrs(rs.RemoteAddr.String())
+				if span.IsRecording() {
+					span.SetAttributes(attrs...)
+				}
+				if gctx != nil {
+					gctx.metricAttrs = append(gctx.metricAttrs, attrs...)
+				}
 			}
 		}
 	case *stats.End:
@@ -269,36 +329,50 @@ func (*config) handleRPC(
 		var s *status.Status
 		if rs.Error != nil {
 			s, _ = status.FromError(rs.Error)
-			rpcStatusAttr = semconv.RPCResponseStatusCode(canonicalString(s.Code()))
+			rpcStatusAttr = semconv.RPCStatusCode(canonicalString(s.Code()))
 		} else {
-			rpcStatusAttr = semconv.RPCResponseStatusCode(canonicalString(grpc_codes.OK))
+			rpcStatusAttr = semconv.RPCStatusCode(canonicalString(grpc_codes.OK))
 		}
+
 		if span.IsRecording() {
 			if s != nil {
-				c, m := recordStatus(s)
-				span.SetStatus(c, m)
+				// Suppress only the default status assignment for configured
+				// codes so any status set by the application is preserved.
+				if _, ok := c.NonErrorCodes[s.Code()]; !ok {
+					span.SetStatus(recordStatus(s))
+				}
 			}
 			span.SetAttributes(rpcStatusAttr)
 			span.End()
 		}
 
-		var metricAttrs []attribute.KeyValue
-		if gctx != nil {
-			// Don't use gctx.metricAttrSet here, because it requires passing
-			// multiple RecordOptions, which would call metric.mergeSets and
-			// allocate a new set for each Record call.
-			metricAttrs = make([]attribute.KeyValue, 0, len(gctx.metricAttrs)+1)
-			metricAttrs = append(metricAttrs, gctx.metricAttrs...)
+		if duration != nil && duration.Enabled(ctx) {
+			var metricAttrs []attribute.KeyValue
+			if gctx != nil {
+				// Avoid creating a new attribute set for each Record call.
+				metricAttrs = make([]attribute.KeyValue, 0, len(gctx.metricAttrs)+2)
+				metricAttrs = append(metricAttrs, gctx.metricAttrs...)
+			}
+			metricAttrs = append(metricAttrs, rpcStatusAttr)
+
+			// error.type is conditionally required when an RPC fails.
+			// Use recordStatus to apply the role-specific client/server rules.
+			if s != nil {
+				if c, _ := recordStatus(s); c == codes.Error {
+					metricAttrs = append(metricAttrs, semconv.ErrorTypeKey.String(canonicalString(s.Code())))
+				}
+			}
+
+			// Use floating-point division for higher precision.
+			elapsedTime := float64(rs.EndTime.Sub(rs.BeginTime)) / float64(time.Second)
+
+			duration.Record(
+				ctx,
+				elapsedTime,
+				metric.WithAttributeSet(attribute.NewSet(metricAttrs...)),
+			)
 		}
-		metricAttrs = append(metricAttrs, rpcStatusAttr)
-		// Allocate vararg slice once.
-		recordOpts := []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(metricAttrs...))}
 
-		// Use floating point division here for higher precision (instead of Millisecond method).
-		// Measure right before calling Record() to capture as much elapsed time as possible.
-		elapsedTime := float64(rs.EndTime.Sub(rs.BeginTime)) / float64(time.Second)
-
-		duration.Record(ctx, elapsedTime, recordOpts...)
 	default:
 		return
 	}
