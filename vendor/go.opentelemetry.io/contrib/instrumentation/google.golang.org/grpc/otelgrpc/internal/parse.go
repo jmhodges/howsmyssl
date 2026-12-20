@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package internal provides internal functionality for the otelgrpc package.
-package internal // import "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/internal"
+package internal
 
 import (
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // ParseFullMethod returns a span name following the OpenTelemetry semantic
@@ -23,5 +23,7 @@ func ParseFullMethod(fullMethod string) (string, []attribute.KeyValue) {
 		return fullMethod, nil
 	}
 	name := fullMethod[1:]
-	return name, []attribute.KeyValue{semconv.RPCMethod(name)}
+	attrs := make([]attribute.KeyValue, 1, 2)
+	attrs[0] = semconv.RPCMethod(name)
+	return name, attrs
 }
