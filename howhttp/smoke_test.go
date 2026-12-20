@@ -120,3 +120,23 @@ func TestServer_RawTLS1274Client(t *testing.T) {
 		t.Errorf("body = %q, want %q", b, "raw")
 	}
 }
+
+func TestServer_SmuggledConnMemoReachable(t *testing.T) {
+	srv := howhttptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := howhttp.SmuggledConnMemo(r.Context()); !ok {
+			http.Error(w, "no smuggled conn memo", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("Get: %s", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+}

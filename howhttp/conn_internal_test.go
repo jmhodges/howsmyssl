@@ -4,6 +4,8 @@ import (
 	"expvar"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -163,5 +165,29 @@ func TestConn_ErrorToStats_PeerReset(t *testing.T) {
 				t.Errorf("IntentionalCloses = %d, want 0", got)
 			}
 		})
+	}
+}
+
+func TestConnMemo_DoRunsOnce(t *testing.T) {
+	var m ConnMemo
+	var calls atomic.Int32
+	var wg sync.WaitGroup
+	got := make([]any, 50)
+	for i := range got {
+		wg.Go(func() {
+			got[i] = m.Do(func() any {
+				calls.Add(1)
+				return new(int)
+			})
+		})
+	}
+	wg.Wait()
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("calls: want 1, got %d", n)
+	}
+	for i, v := range got {
+		if v != got[0] {
+			t.Errorf("result %d: want the first call's value, got another", i)
+		}
 	}
 }
