@@ -24,11 +24,23 @@ func (k *contextKey) String() string { return "howhttp context value " + k.name 
 // out to handlers that need to investigate the client's TLS settings.
 var smuggledConnKey = &contextKey{"smuggledConn"}
 
+// connMemoKey is for smuggling our wrapping *Conn's ConnMemo out to handlers
+// that want to compute something once per connection.
+var connMemoKey = &contextKey{"connMemo"}
+
 // SmuggledConn returns the underlying *tls1274.Conn that was attached to the
 // request's context.
 func SmuggledConn(ctx context.Context) (*tls1274.Conn, bool) {
 	tc, ok := ctx.Value(smuggledConnKey).(*tls1274.Conn)
 	return tc, ok
+}
+
+// SmuggledConnMemo returns the ConnMemo of the connection the request came in
+// on. Every request on one connection (including every HTTP/2 stream on it)
+// gets the same ConnMemo.
+func SmuggledConnMemo(ctx context.Context) (*ConnMemo, bool) {
+	m, ok := ctx.Value(connMemoKey).(*ConnMemo)
+	return m, ok
 }
 
 // addTLSConnToContext is suitable for use as http.Server.ConnContext. It pulls
@@ -46,6 +58,7 @@ func addTLSConnToContext(ctx context.Context, c net.Conn) context.Context {
 		log.Printf("howhttp.addTLSConnToContext: unable to convert net.Conn to *howhttp.Conn: %#v\n", c)
 		return ctx
 	}
+	ctx = context.WithValue(ctx, connMemoKey, &tc.memo)
 	return context.WithValue(ctx, smuggledConnKey, tc.Conn)
 }
 

@@ -76,7 +76,8 @@
           <ul>
             <li>They do not support ephemeral key cipher suites.</li>
             <li>They do not support session tickets.</li>
-            <li>They are using TLS 1.1 and the current date is before June 14th, 2026 10 AM PT.</li>
+            <li>They are using TLS 1.1 and the current time is before
+            December 14th, 2026 10 AM PT.</li>
             <li>Their highest supported TLS version is TLS 1.2 and the current
             time is after June 14th, 2026 10 AM PT.</li>
             <li>They do not support post-quantum key agreement and the current
@@ -91,6 +92,8 @@
               the list of known insecure cipher suites in
               the <a href="https://github.com/jmhodges/howsmyssl/blob/main/insecure_suites.go">howsmyssl
               repository</a> on GitHub.</li>
+            <li>It supports <a href="#unknown-cipher-suites-supported">cipher
+              suites that How's My SSL? does not recognize</a>.</li>
             <li>It supports TLS compression (that is compression of the
               encryption information used to secure your connection) which
               exposes it to the
@@ -99,8 +102,8 @@
             <li>It is susceptible to the
               <a href="https://en.wikipedia.org/wiki/Transport_Layer_Security#BEAST_attack">BEAST
                 attack</a>.</li>
-            <li>Their highest supported TLS version is TLS 1.2 and the current
-            time is after December 14th, 2026 10 AM PT.</li>
+            <li>Their highest supported TLS version is TLS 1.1 or TLS 1.2 and
+            the current time is after December 14th, 2026 10 AM PT.</li>
             <li>They do not support post-quantum key agreement and the current
             time is after December 14th, 2026 10 AM PT.</li>
           </ul>
@@ -128,7 +131,7 @@
             features plus downgrade attack prevention, improved latency, support for more modern elliptical curves,
             and all of TLS 1.3 connections are forward secret.
             Clients using TLS 1.3 may be set to <span class="label okay">Probably Okay</span>.
-            Clients whose highest supported TLS version is TLS 1.2 are downgraded
+            Clients whose highest supported TLS version is TLS 1.2 were downgraded
             to <span class="label improvable">Improvable</span> on June 14th, 2026
             at 10 AM PT, and to <span class="label bad">Bad</span> on
             December 14th, 2026 at 10 AM PT. TLS 1.3 is required for
@@ -139,7 +142,7 @@
             workarounds built into clients and servers. Many deployed clients
             and servers of TLS 1.0 do not implement those workarounds and, so,
             TLS 1.1 is a good improvement. However, the modern security
-            environment has pushed us to TLS 1.3. Clients using TLS 1.1 will be
+            environment has pushed us to TLS 1.3. Clients using TLS 1.1 were
             marked down to at least
             <span class="label improvable">Improvable</span>, and to
             <span class="label bad">Bad</span> on December 14th, 2026 at 10 AM
@@ -191,9 +194,9 @@
           <p>Clients that support post-quantum key agreement will be defaulted
           to <span class="label okay">Probably Okay</span>. On June 14th, 2026
           at 10 AM PT, clients that do not support post-quantum key
-          agreement are downgraded to <span class="label improvable">Improvable</span>.</p>
+          agreement were downgraded to <span class="label improvable">Improvable</span>.</p>
           <p>On December 14th, 2026 at 10 AM PT, clients that do not
-          support post-quantum key agreement are downgraded to <span class="label
+          support post-quantum key agreement were downgraded to <span class="label
           bad">Bad</span>.</p>
 
           <h4 class="fragpadded" id="ephemeral-key-support"><a class="anchor-link" href="#ephemeral-key-support" aria-label="Link to Ephemeral Key Support">#</a>Ephemeral Key Support</h4>
@@ -212,7 +215,7 @@
             the client and server to make the key smaller at the same
             security. Clients with support for ephemeral key cipher
             suites will be defaulted to <span class="label okay">Probably Okay</span>. Clients without it will be
-            marked as <span class="label bad">Bad</span>.</p>
+            marked as <span class="label improvable">Improvable</span>.</p>
 
           <h4 class="fragpadded" id="session-ticket-support"><a class="anchor-link" href="#session-ticket-support" aria-label="Link to Session Ticket Support">#</a>Session Ticket Support</h4>
           <p>Session tickets are a mechanism to speed up resumption of encrypted
