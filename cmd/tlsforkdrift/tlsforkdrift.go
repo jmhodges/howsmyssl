@@ -15,8 +15,9 @@
 // request that alone says nothing about the pull request. With -pr-base-dir,
 // it also exits 0 when upstream changed but the commit the pull request is to
 // be merged into gets the same report, word for word, and it says so. The
-// report names the fork's Go version and the Go version the Dockerfile builds
-// with, so a pull request that moves either one doesn't get that pass.
+// report names the fork's Go version and the Go version of the Dockerfile's
+// golang image, so a pull request that moves either one doesn't get that
+// pass. goVersionFrom says what it can't see of a Dockerfile.
 package main
 
 import (
@@ -33,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const procedureDoc = "docs/FORKING_CRYPTO_TLS.md"
@@ -50,7 +52,34 @@ func main() {
 	base := flag.String("base", "", "Go version to compare from, like 1.27.4 (default: the version of the tls<goversion> fork the main package imports)")
 	prBaseDir := flag.String("pr-base-dir", "", "directory holding a checkout of the commit a pull request is to be merged into. When the fork is behind and the report for that checkout is the same, the pull request did not put it behind, and the exit code is 0")
 	flag.Parse()
+	if *prBaseDir != "" {
+		if err := otherCheckout(*prBaseDir); err != nil {
+			fmt.Fprintln(os.Stderr, "tlsforkdrift:", err)
+			os.Exit(2)
+		}
+	}
 	os.Exit(check(*base, *prBaseDir, os.Stdout, os.Stderr, run))
+}
+
+// otherCheckout returns an error when dir is in the module the current
+// directory is in. A checkout always gets the same report as itself, so
+// -pr-base-dir would then let every run pass.
+func otherCheckout(dir string) error {
+	var gomods [2]os.FileInfo
+	for i, d := range []string{"", dir} {
+		gomod, err := goOutput(d, "env", "GOMOD")
+		if err != nil {
+			return err
+		}
+		gomods[i], err = os.Stat(strings.TrimSpace(gomod))
+		if err != nil {
+			return err
+		}
+	}
+	if os.SameFile(gomods[0], gomods[1]) {
+		return fmt.Errorf("-pr-base-dir %s is the checkout this is run in, not another one to compare it with", dir)
+	}
+	return nil
 }
 
 // check prints the report for the module in the current directory and returns
@@ -107,13 +136,11 @@ func run(dir, base string, out io.Writer) (differing int, err error) {
 			return 0, err
 		}
 	}
-	// Run outside the module so its vendor directory and go.mod don't get a
-	// say in these lookups.
-	list, err := goOutput(os.TempDir(), "list", "-m", "-versions", "go")
+	all, err := goVersions()
 	if err != nil {
 		return 0, err
 	}
-	targets, err := newerReleases(base, strings.Fields(list))
+	targets, err := newerReleases(base, all)
 	if err != nil {
 		return 0, err
 	}
@@ -160,10 +187,9 @@ func run(dir, base string, out io.Writer) (differing int, err error) {
 	return differing, nil
 }
 
-var dockerfileFrom = regexp.MustCompile(`(?m)^FROM golang:([0-9][0-9.]*)`)
-
 // dockerfileGoVersion returns the Go version of the golang image that the
-// Dockerfile of the module in dir builds with, like 1.27.5. It is the version
+// Dockerfile of the module in dir builds with, like 1.27.5. For a Dockerfile
+// written plainly, it is the version
 // .github/actions/setup-go-from-dockerfile installs.
 func dockerfileGoVersion(dir string) (string, error) {
 	gomod, err := goOutput(dir, "env", "GOMOD")
@@ -178,12 +204,114 @@ func dockerfileGoVersion(dir string) (string, error) {
 	return goVersionFrom(dockerfile, content)
 }
 
+var (
+	// golangFrom is how setup-go-from-dockerfile's sed wants the golang
+	// FROM written.
+	golangFrom = regexp.MustCompile(`^FROM golang:([0-9][0-9.]*)`)
+	// plainImage is an image written out in full, not given by a build
+	// argument.
+	plainImage = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
+	// whitespace is what docker build's parser splits an instruction's
+	// words at.
+	whitespace = regexp.MustCompile(`[\t\v\f\r ]+`)
+	// escapeDirective is the comment that gives a Dockerfile another line
+	// continuation character than the backslash.
+	escapeDirective = regexp.MustCompile(`(?i)^#\s*escape\s*=`)
+	// lineContinuation is docker build's own pattern for a line that goes
+	// on in the next one: it ends in a backslash that no other backslash
+	// comes before. See setEscapeToken in
+	// github.com/moby/buildkit/frontend/dockerfile/parser.
+	lineContinuation = regexp.MustCompile(`([^\\])\\[ \t]*$|^\\[ \t]*$`)
+)
+
+// goVersionFrom returns the Go version of the Dockerfile's golang image. It
+// wants exactly one FROM instruction that names a golang image, as
+// forkVersion wants exactly one fork: with two golang stages it can't say
+// which one builds the site, and a pull request could move one of them
+// unseen. For the same reason a FROM instruction whose image it can't read is
+// an error: one given by a build argument, or one with a quote or a backslash
+// anywhere in the instruction.
+//
+// The version that the tag of that one instruction starts with is all it
+// sees. A Dockerfile that gets its Go any other way is beyond it: an image
+// not named golang, a digest that is not that tag's, COPY --from or RUN
+// --mount naming an image, a toolchain fetched in a RUN or ENV line, a FROM
+// that a here-document hides, or a "# syntax=" line naming a frontend that
+// reads Dockerfiles differently.
 func goVersionFrom(dockerfile string, content []byte) (string, error) {
-	m := dockerfileFrom.FindSubmatch(content)
-	if m == nil {
-		return "", fmt.Errorf("no FROM golang:<version> line in %s", dockerfile)
+	all, err := instructions(dockerfile, content)
+	if err != nil {
+		return "", err
 	}
-	return string(m[1]), nil
+	var golangs []string
+	for _, instruction := range all {
+		fields := whitespace.Split(strings.TrimSpace(instruction), -1)
+		if !strings.EqualFold(fields[0], "FROM") {
+			continue
+		}
+		// FROM [--platform=...] image[:tag][@digest] [AS name]
+		image := ""
+		for _, f := range fields[1:] {
+			if !strings.HasPrefix(f, "--") {
+				image = f
+				break
+			}
+		}
+		// With a quote or a backslash in it, its words are not what the
+		// white space makes of them.
+		if strings.ContainsAny(instruction, "\"'\\") || !plainImage.MatchString(image) {
+			return "", fmt.Errorf("can't read the image of %q in %s", instruction, dockerfile)
+		}
+		name, _, _ := strings.Cut(image, "@")
+		name = name[strings.LastIndex(name, "/")+1:]
+		name, _, _ = strings.Cut(name, ":")
+		if strings.EqualFold(name, "golang") {
+			golangs = append(golangs, instruction)
+		}
+	}
+	if len(golangs) != 1 {
+		return "", fmt.Errorf("want exactly one FROM line that names a golang image in %s, found %d", dockerfile, len(golangs))
+	}
+	m := golangFrom.FindStringSubmatch(golangs[0])
+	if m == nil {
+		return "", fmt.Errorf("%q in %s is not written as FROM golang:<version>", golangs[0], dockerfile)
+	}
+	return m[1], nil
+}
+
+// instructions returns the Dockerfile's instructions, each as one string. It
+// splits them by the rules of docker build's parser, here-documents aside: a
+// line that matches lineContinuation goes on in the next line, and comment
+// lines and empty lines are no part of any instruction. It doesn't know
+// here-documents, and returns their lines as instructions too.
+func instructions(dockerfile string, content []byte) ([]string, error) {
+	// docker build skips a byte order mark.
+	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
+	var all []string
+	current := ""
+	for _, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimRight(line, "\r")
+		trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed[0] == '#' {
+			if escapeDirective.MatchString(trimmed) {
+				return nil, fmt.Errorf("%s has the line %q, and only the backslash is followed as a line continuation character", dockerfile, trimmed)
+			}
+			continue
+		}
+		if lineContinuation.MatchString(line) {
+			current += lineContinuation.ReplaceAllString(line, "$1")
+			continue
+		}
+		all = append(all, current+line)
+		current = ""
+	}
+	if current != "" {
+		all = append(all, current)
+	}
+	return all, nil
 }
 
 var forkImport = regexp.MustCompile(`^github\.com/jmhodges/howsmyssl/tls1([0-9]{2})([0-9]+)$`)
@@ -263,15 +391,27 @@ func newerReleases(base string, all []string) ([]string, error) {
 	return targets, nil
 }
 
-// goroot returns the GOROOT of the given Go version. The go command downloads
-// that toolchain if it has to, and a toolchain comes with its src directory.
-func goroot(version string) (string, error) {
-	cmd := exec.Command("go", "env", "GOROOT")
-	cmd.Dir = os.TempDir()
-	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=go"+version)
-	out, err := output(cmd)
-	return strings.TrimSpace(out), err
-}
+// goVersions and goroot are the two lookups that need the network. They are
+// variables so that the tests can put made-up Go releases in their place.
+var (
+	// goVersions returns every Go version there is, like 1.27.4 and 1.28rc1.
+	goVersions = func() ([]string, error) {
+		// Run outside the module so its vendor directory and go.mod don't
+		// get a say in this lookup.
+		list, err := goOutput(os.TempDir(), "list", "-m", "-versions", "go")
+		return strings.Fields(list), err
+	}
+	// goroot returns the GOROOT of the given Go version. The go command
+	// downloads that toolchain if it has to, and a toolchain comes with its
+	// src directory.
+	goroot = func(version string) (string, error) {
+		cmd := exec.Command("go", "env", "GOROOT")
+		cmd.Dir = os.TempDir()
+		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=go"+version)
+		out, err := output(cmd)
+		return strings.TrimSpace(out), err
+	}
+)
 
 func goOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("go", args...)
