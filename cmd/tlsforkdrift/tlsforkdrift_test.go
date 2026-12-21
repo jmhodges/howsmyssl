@@ -116,6 +116,13 @@ func TestTool(t *testing.T) {
 		// Never a release to compare with.
 		"1.28rc1=" + t.TempDir(),
 	}
+	// Go 1.27.5 to 1.27.6 changes exactly one file.
+	go1276OneFile := "1.27.6=" + writeTree(t, map[string]string{
+		"src/crypto/tls/common.go":                   "6",
+		"src/crypto/tls/conn.go":                     "same",
+		"src/crypto/tls/policy.go":                   "new",
+		"src/crypto/internal/fips140/tls12/tls12.go": "5",
+	})
 	// With Go 1.28.0 out as well, a fork has two releases to be compared
 	// with: the newest of its own line and the newest of all.
 	go1280 := "1.28.0=" + writeTree(t, map[string]string{
@@ -159,6 +166,8 @@ func TestTool(t *testing.T) {
 		{name: "up to date", fork: "tls1275", dockerfile: go1275, want: 0, wantStdout: newest},
 		{name: "behind with -base", fork: "tls1275", dockerfile: go1275, args: []string{"-base", "1.27.3"}, want: 1,
 			wantStdout: wantReport("1.27.3", "given with -base", "", "crypto/internal/fips140/tls12/tls12.go", "crypto/tls/common.go", "crypto/tls/policy.go (added)")},
+		{name: "behind by one file", fork: "tls1275", dockerfile: go1275, moreReleases: []string{go1276OneFile}, want: 1,
+			wantStdout: wantChanged("1.27.5", "1.27.6", copied, "crypto/tls/common.go") + wantEnd("1.27.5")},
 		{name: "behind two releases", fork: "tls1274", dockerfile: go1275, moreReleases: []string{go1280}, want: 1,
 			wantStdout: wantChanged("1.27.4", "1.27.5", copied, "crypto/tls/common.go", "crypto/tls/policy.go (added)") +
 				wantChanged("1.27.4", "1.28.0", copied, "crypto/internal/fips140/tls13/tls13.go (added)", "crypto/tls/common.go", "crypto/tls/conn.go (removed)", "crypto/tls/policy.go (added)") +
@@ -167,7 +176,7 @@ func TestTool(t *testing.T) {
 			wantStdout: "Go 1.27.6 leaves crypto/tls as it was in Go 1.27.5, which the crypto/tls fork was copied from. No re-fork is needed for it.\n\n" +
 				wantChanged("1.27.5", "1.28.0", copied, "crypto/internal/fips140/tls13/tls13.go (added)", "crypto/tls/conn.go (removed)") +
 				wantEnd("1.27.5")},
-		{name: "two golang stages", fork: "tls1274", dockerfile: twoStages, want: 2, wantStderr: "want exactly one FROM line that names a golang image"},
+		{name: "two golang stages", fork: "tls1274", dockerfile: twoStages, want: 2, wantStderr: "want exactly one FROM line that names golang"},
 
 		// The pull request step.
 		{name: "pull request that moves nothing", fork: "tls1274", dockerfile: go1275, prBaseFork: "tls1274", prBaseDockerfile: go1275, want: 0, wantStdout: behind + notCaused},
@@ -177,7 +186,7 @@ func TestTool(t *testing.T) {
 		{name: "pull request that moves the fork back", fork: "tls1273", dockerfile: go1275, prBaseFork: "tls1274", prBaseDockerfile: go1275, want: 1, wantStdout: movedBack + different + behind},
 		{name: "pull request that moves the fork forward, still behind", fork: "tls1274", dockerfile: go1275, prBaseFork: "tls1273", prBaseDockerfile: go1275, want: 1, wantStdout: behind + different + movedBack},
 		{name: "pull request that moves the Dockerfile's Go", fork: "tls1274", dockerfile: go1276, prBaseFork: "tls1274", prBaseDockerfile: go1275, want: 1, wantStdout: goBumped + different + behind},
-		{name: "pull request that moves the Dockerfile's Go in a second golang stage", fork: "tls1274", dockerfile: twoStages, prBaseFork: "tls1274", prBaseDockerfile: go1275, want: 2, wantStderr: "want exactly one FROM line that names a golang image"},
+		{name: "pull request that moves the Dockerfile's Go in a second golang stage", fork: "tls1274", dockerfile: twoStages, prBaseFork: "tls1274", prBaseDockerfile: go1275, want: 2, wantStderr: "want exactly one FROM line that names golang"},
 		{name: "pull request whose base has two golang stages", fork: "tls1274", dockerfile: go1275, prBaseFork: "tls1274", prBaseDockerfile: twoStages, want: 2, wantStdout: behind, wantStderr: "for the pull request's base in "},
 		{name: "-base with -pr-base-dir", fork: "tls1274", dockerfile: go1275, prBaseFork: "tls1274", prBaseDockerfile: go1275, args: []string{"-base", "1.27.4"}, want: 2, wantStderr: "can't be used together"},
 	}
@@ -238,6 +247,7 @@ func TestCheck(t *testing.T) {
 	}
 	upToDate := result{report: "Go 1.27.5 is the newest Go release.\n"}
 	behind := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.4.\nThe Dockerfile builds with Go 1.27.5.\n", differing: 10}
+	behindByOneFile := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.4.\n", differing: 1}
 	// As many differences as behind, so only the report's words tell them
 	// apart.
 	movedBack := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.3.\nThe Dockerfile builds with Go 1.27.5.\n", differing: 10}
@@ -261,6 +271,7 @@ func TestCheck(t *testing.T) {
 		// hand are made, being behind always fails.
 		{name: "up to date", here: upToDate, want: 0},
 		{name: "behind", here: behind, want: 1},
+		{name: "behind by one file", here: behindByOneFile, want: 1},
 		{name: "behind with -base", here: behind, base: "1.27.4", want: 1},
 		{name: "could not compare", here: broken, want: 2},
 
@@ -329,71 +340,29 @@ func TestGoVersionFrom(t *testing.T) {
 		{"FROM golang:1.28.0 AS build\n", "1.28.0", false},
 		{"FROM golang:1.28\n", "1.28", false},
 		// Only the digest differs from the first one.
-		{"FROM golang:1.27.5@sha256:69a66737 AS build\n", "1.27.5", false},
-		// Stages that build from other stages or that are only named after Go.
-		{"FROM golang:1.27.5 AS golang\nFROM golang AS build\nFROM scratch AS golang-out\n", "", true},
-		{"FROM golang:1.27.5 AS build\nFROM build AS test\nFROM scratch AS golang-out\n", "1.27.5", false},
-		// Only a FROM line counts, not a mention of one.
+		{"FROM golang:1.27.5@sha256:69a66737 AS build\r\nFROM debian:13-slim\r\n", "1.27.5", false},
+		// Only a line that starts with FROM counts, not a mention of one.
 		{"# was FROM golang:1.26.0\nFROM golang:1.27.5 AS build\nRUN echo FROM golang:1.28.0\n", "1.27.5", false},
 		{"FROM debian:13-slim\n", "", true},
 		{"# FROM golang:1.27.5\nFROM debian:13-slim\n", "", true},
-		{"# FROM golang:1.26.0\nFROM --platform=linux/amd64 golang:1.27.5\n", "", true},
+		{"", "", true},
+		// Not written as setup-go-from-dockerfile reads it.
 		{"FROM golang:latest\n", "", true},
-		// Not the form setup-go-from-dockerfile reads.
 		{"FROM --platform=linux/amd64 golang:1.27.5\n", "", true},
 		{"from golang:1.27.5\n", "", true},
 		{"  FROM golang:1.27.5\n", "", true},
-		{"FROM  golang:1.27.5\n", "", true},
+		{"FROM\tgolang:1.27.5\n", "", true},
 		{"FROM docker.io/library/golang:1.27.5\n", "", true},
+		{"FROM golang:${GO_VERSION}\n", "", true},
 		// Two golang stages, however the second is written: which one
 		// builds the site is not this function's to say.
 		{"FROM golang:1.27.4 AS unused\nFROM golang:1.27.5 AS build\n", "", true},
 		{"FROM golang:1.27.4 AS unused\nFROM --platform=linux/amd64 golang:1.27.5 AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\nfrom docker.io/library/golang:1.27.5 AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\n  FROM\tlocalhost:5000/mirror/golang@sha256:69a66737 AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\nFROM GOLANG:1.27.5 AS build\n", "", true},
-		// An image that can't be read could be a second golang stage.
-		{"ARG GO=golang:1.27.5\nFROM golang:1.27.4 AS unused\nFROM ${GO} AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\nFROM\n", "", true},
-		// A line that ends in a backslash goes on in the next one, comment
-		// lines and empty lines left out, as docker build reads it.
-		{"FROM golang:1.27.5 \\\n  AS build\n", "1.27.5", false},
-		{"FROM golang:1.27.4 AS unused\nFROM \\\n  golang:1.27.5 AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\nFROM\\\n golang:1.27.5 AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\nFR\\\nOM golang:1.27.5 AS build\n", "", true},
-		{"FROM golang:1.27.4 AS unused\nFROM \\ \t\r\n\n# the build stage\n golang:1.27.5 AS build\n", "", true},
-		{"FROM golang:1.27.5 AS build\nRUN go build \\\n# not this:\nFROM golang:1.28.0\nFROM debian:13-slim\n", "1.27.5", false},
-		{"FROM golang:1.27.5 AS build\nRUN go version # \\\nFROM debian:13-slim\n", "1.27.5", false},
-		{"FROM golang:1.27.5 AS build\nRUN go build \\", "1.27.5", false},
-		{"FROM golang:1.27.5 AS build\r\nRUN go build \\\r\n  -o /out .\r\n", "1.27.5", false},
-		// What docker build does not take for a continued line or for a
-		// comment, this must not either: the FROM after it is a stage.
-		{"FROM golang:1.27.5 AS unused\nRUN echo \\\\\nFROM golang:1.28.0 AS build\n", "", true},
-		{"FROM golang:1.27.5 AS unused\nRUN true \\\r \nFROM golang:1.28.0 AS build\n", "", true},
-		{"FROM golang:1.27.5 AS unused\nRUN true \\\v\nFROM golang:1.28.0 AS build\n", "", true},
-		// And what it does take for a comment is no part of an instruction,
-		// whatever the white space before it.
-		{"FROM golang:1.27.5 AS unused\n\v# x \\\nFROM golang:1.28.0 AS build\n", "", true},
-		{"FROM golang:1.27.5 AS unused\n\u00a0# x \\\nFROM golang:1.28.0 AS build\n", "", true},
-		{"FROM golang:1.27.5 AS build\nRUN go build \\\n\f# not this:\nFROM golang:1.28.0\nFROM debian:13-slim\n", "1.27.5", false},
-		// docker build skips a byte order mark, so the first line counts.
-		{"\xef\xbb\xbfFROM golang:1.27.4 AS unused\nFROM golang:1.27.5 AS build\n", "", true},
-		{"\xef\xbb\xbfFROM golang:1.27.5 AS build\n", "1.27.5", false},
-		// With another line continuation character, lines join up in a way
-		// this doesn't follow.
-		{"# escape=`\nFROM golang:1.27.5 AS build\n", "", true},
-		{"# syntax=docker/dockerfile:1\n#Escape = `\nFROM golang:1.27.5 AS build\n", "", true},
-		{"\v# escape=`\nFROM golang:1.27.5 AS unused\nRUN echo \\\nFROM golang:1.28.0 AS build\n", "", true},
-		// An image in quotes or with an escaped character is one it can't
-		// read.
-		{"FROM golang:1.27.5 AS unused\nFROM \"golang:1.28.0\" AS build\n", "", true},
-		{"FROM golang:1.27.5 AS unused\nFROM gol\\ang:1.28.0 AS build\n", "", true},
-		// So is one after a flag in quotes, which can hold spaces.
-		{"FROM golang:1.27.5 AS unused\nFROM --platform=\"linux/amd64 debian \" golang:1.28.0 AS build\n", "", true},
-		{"FROM golang:1.27.5 AS build\nFROM --platform=$TARGETPLATFORM debian:13-slim\n", "1.27.5", false},
-		// docker build splits words at fewer characters than Go's
-		// strings.Fields: this image is not golang:1.27.5 to it.
-		{"FROM golang:1.27.5\u00a0AS build\n", "", true},
+		{"FROM golang:1.27.4 AS unused\n  from\tlocalhost:5000/mirror/GoLang@sha256:69a66737 AS build\n", "", true},
+		{"FROM golang:1.27.4 AS unused\nFROM \"golang:1.27.5\" AS build\n", "", true},
+		// A stage that is only named after Go counts as one too, which
+		// errs on the side of failing.
+		{"FROM golang:1.27.5 AS build\nFROM scratch AS golang-out\n", "", true},
 	}
 	for _, tt := range tests {
 		got, err := goVersionFrom("Dockerfile", []byte(tt.dockerfile))

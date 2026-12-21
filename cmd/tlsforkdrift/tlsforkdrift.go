@@ -34,7 +34,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 const procedureDoc = "docs/FORKING_CRYPTO_TLS.md"
@@ -188,9 +187,10 @@ func run(dir, base string, out io.Writer) (differing int, err error) {
 }
 
 // dockerfileGoVersion returns the Go version of the golang image that the
-// Dockerfile of the module in dir builds with, like 1.27.5. For a Dockerfile
-// written plainly, it is the version
-// .github/actions/setup-go-from-dockerfile installs.
+// Dockerfile of the module in dir builds with, like 1.27.5. It is the version
+// .github/actions/setup-go-from-dockerfile installs. run reads it before it
+// compares anything, so a Dockerfile it can't read ends the run with that
+// error and no report, on the weekly run too.
 func dockerfileGoVersion(dir string) (string, error) {
 	gomod, err := goOutput(dir, "env", "GOMOD")
 	if err != nil {
@@ -204,114 +204,40 @@ func dockerfileGoVersion(dir string) (string, error) {
 	return goVersionFrom(dockerfile, content)
 }
 
-var (
-	// golangFrom is how setup-go-from-dockerfile's sed wants the golang
-	// FROM written.
-	golangFrom = regexp.MustCompile(`^FROM golang:([0-9][0-9.]*)`)
-	// plainImage is an image written out in full, not given by a build
-	// argument.
-	plainImage = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
-	// whitespace is what docker build's parser splits an instruction's
-	// words at.
-	whitespace = regexp.MustCompile(`[\t\v\f\r ]+`)
-	// escapeDirective is the comment that gives a Dockerfile another line
-	// continuation character than the backslash.
-	escapeDirective = regexp.MustCompile(`(?i)^#\s*escape\s*=`)
-	// lineContinuation is docker build's own pattern for a line that goes
-	// on in the next one: it ends in a backslash that no other backslash
-	// comes before. See setEscapeToken in
-	// github.com/moby/buildkit/frontend/dockerfile/parser.
-	lineContinuation = regexp.MustCompile(`([^\\])\\[ \t]*$|^\\[ \t]*$`)
-)
+// golangFrom is the line setup-go-from-dockerfile's sed reads.
+var golangFrom = regexp.MustCompile(`^FROM golang:([0-9][0-9.]*)`)
 
 // goVersionFrom returns the Go version of the Dockerfile's golang image. It
-// wants exactly one FROM instruction that names a golang image, as
-// forkVersion wants exactly one fork: with two golang stages it can't say
-// which one builds the site, and a pull request could move one of them
-// unseen. For the same reason a FROM instruction whose image it can't read is
-// an error: one given by a build argument, or one with a quote or a backslash
-// anywhere in the instruction.
+// wants exactly one line that starts with FROM and has "golang" in it, as
+// forkVersion wants exactly one fork, and it wants that line written FROM
+// golang:<version>. Anything else is an error: with two golang stages it
+// can't say which one builds the site, and a pull request could move one of
+// them unseen.
 //
-// The version that the tag of that one instruction starts with is all it
-// sees. A Dockerfile that gets its Go any other way is beyond it: an image
-// not named golang, a digest that is not that tag's, COPY --from or RUN
-// --mount naming an image, a toolchain fetched in a RUN or ENV line, a FROM
-// that a here-document hides, or a "# syntax=" line naming a frontend that
-// reads Dockerfiles differently.
+// It reads lines, not Dockerfile syntax, because this check is a reminder for
+// honest changes and not a guard. It can't see a FROM that is continued over
+// lines, given by a build argument, or kept from it by an escape directive, a
+// byte order mark or odd white space. Nor can it see a Dockerfile that gets
+// its Go another way than by that line's tag: an image not named golang, a
+// digest that is not that tag's, COPY --from or RUN --mount naming an image,
+// a toolchain fetched in a RUN or ENV line, or a "# syntax=" frontend that
+// reads the file differently.
 func goVersionFrom(dockerfile string, content []byte) (string, error) {
-	all, err := instructions(dockerfile, content)
-	if err != nil {
-		return "", err
-	}
 	var golangs []string
-	for _, instruction := range all {
-		fields := whitespace.Split(strings.TrimSpace(instruction), -1)
-		if !strings.EqualFold(fields[0], "FROM") {
-			continue
-		}
-		// FROM [--platform=...] image[:tag][@digest] [AS name]
-		image := ""
-		for _, f := range fields[1:] {
-			if !strings.HasPrefix(f, "--") {
-				image = f
-				break
-			}
-		}
-		// With a quote or a backslash in it, its words are not what the
-		// white space makes of them.
-		if strings.ContainsAny(instruction, "\"'\\") || !plainImage.MatchString(image) {
-			return "", fmt.Errorf("can't read the image of %q in %s", instruction, dockerfile)
-		}
-		name, _, _ := strings.Cut(image, "@")
-		name = name[strings.LastIndex(name, "/")+1:]
-		name, _, _ = strings.Cut(name, ":")
-		if strings.EqualFold(name, "golang") {
-			golangs = append(golangs, instruction)
+	for _, line := range strings.Split(string(content), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.EqualFold(fields[0], "FROM") && strings.Contains(strings.ToLower(line), "golang") {
+			golangs = append(golangs, line)
 		}
 	}
 	if len(golangs) != 1 {
-		return "", fmt.Errorf("want exactly one FROM line that names a golang image in %s, found %d", dockerfile, len(golangs))
+		return "", fmt.Errorf("want exactly one FROM line that names golang in %s, found %d", dockerfile, len(golangs))
 	}
 	m := golangFrom.FindStringSubmatch(golangs[0])
 	if m == nil {
-		return "", fmt.Errorf("%q in %s is not written as FROM golang:<version>", golangs[0], dockerfile)
+		return "", fmt.Errorf("the line %q in %s is not written as FROM golang:<version>", strings.TrimSpace(golangs[0]), dockerfile)
 	}
 	return m[1], nil
-}
-
-// instructions returns the Dockerfile's instructions, each as one string. It
-// splits them by the rules of docker build's parser, here-documents aside: a
-// line that matches lineContinuation goes on in the next line, and comment
-// lines and empty lines are no part of any instruction. It doesn't know
-// here-documents, and returns their lines as instructions too.
-func instructions(dockerfile string, content []byte) ([]string, error) {
-	// docker build skips a byte order mark.
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
-	var all []string
-	current := ""
-	for _, line := range strings.Split(string(content), "\n") {
-		line = strings.TrimRight(line, "\r")
-		trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
-		if trimmed == "" {
-			continue
-		}
-		if trimmed[0] == '#' {
-			if escapeDirective.MatchString(trimmed) {
-				return nil, fmt.Errorf("%s has the line %q, and only the backslash is followed as a line continuation character", dockerfile, trimmed)
-			}
-			continue
-		}
-		if lineContinuation.MatchString(line) {
-			current += lineContinuation.ReplaceAllString(line, "$1")
-			continue
-		}
-		all = append(all, current+line)
-		current = ""
-	}
-	if current != "" {
-		all = append(all, current)
-	}
-	return all, nil
 }
 
 var forkImport = regexp.MustCompile(`^github\.com/jmhodges/howsmyssl/tls1([0-9]{2})([0-9]+)$`)
