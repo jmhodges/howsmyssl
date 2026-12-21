@@ -1,11 +1,127 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func TestCheck(t *testing.T) {
+	const prBaseDir = "/pr-base"
+	type result struct {
+		report    string
+		differing int
+		err       error
+	}
+	upToDate := result{report: "Go 1.27.5 is the newest Go release.\n"}
+	behind := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.4.\nThe Dockerfile builds with Go 1.27.5.\n", differing: 10}
+	// As many differences as behind, so only the report's words tell them
+	// apart.
+	movedBack := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.3.\nThe Dockerfile builds with Go 1.27.5.\n", differing: 10}
+	goBumped := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.4.\nThe Dockerfile builds with Go 1.27.6.\n", differing: 10}
+	furtherBehind := result{report: "Go 1.27.5 changed crypto/tls since Go 1.27.2.\nThe Dockerfile builds with Go 1.27.5.\n", differing: 12}
+	broken := result{err: errors.New("no go command")}
+	const passesAsNotCaused = "\n**This pull request did not put the fork behind, so this run passes.** The commit it is to be merged into gets the same report, with the same 10 upstream differences listed above."
+	const failsAsDifferent = "\nThe commit this pull request is to be merged into gets a different report, so this run fails as it would on the default branch. That commit's report:\n\n"
+	tests := []struct {
+		name string
+		// What the comparison finds for the current directory, and for the
+		// commit a pull request is to be merged into.
+		here, prBase result
+		base         string
+		prBaseDir    string
+		want         int
+		// What follows the current directory's report on stdout.
+		wantAfterReport string
+	}{
+		// Without -pr-base-dir, which is how the scheduled run and a run by
+		// hand are made, being behind always fails.
+		{name: "up to date", here: upToDate, want: 0},
+		{name: "behind", here: behind, want: 1},
+		{name: "behind with -base", here: behind, base: "1.27.4", want: 1},
+		{name: "could not compare", here: broken, want: 2},
+
+		{name: "pull request up to date", here: upToDate, prBase: upToDate, prBaseDir: prBaseDir, want: 0},
+		{name: "pull request catches the fork up", here: upToDate, prBase: behind, prBaseDir: prBaseDir, want: 0},
+		{name: "pull request as far behind as its base", here: behind, prBase: behind, prBaseDir: prBaseDir, want: 0, wantAfterReport: passesAsNotCaused + " The scheduled run on the default branch is the one that fails for them.\n"},
+		{name: "pull request puts the fork behind", here: behind, prBase: upToDate, prBaseDir: prBaseDir, want: 1, wantAfterReport: failsAsDifferent + upToDate.report},
+		{name: "pull request puts the fork further behind", here: furtherBehind, prBase: behind, prBaseDir: prBaseDir, want: 1, wantAfterReport: failsAsDifferent + behind.report},
+		{name: "pull request moves the fork back to a version as many files behind", here: movedBack, prBase: behind, prBaseDir: prBaseDir, want: 1, wantAfterReport: failsAsDifferent + behind.report},
+		{name: "pull request catches the fork up part of the way", here: behind, prBase: furtherBehind, prBaseDir: prBaseDir, want: 1, wantAfterReport: failsAsDifferent + furtherBehind.report},
+		{name: "pull request moves the Dockerfile's Go while the fork is behind", here: goBumped, prBase: behind, prBaseDir: prBaseDir, want: 1, wantAfterReport: failsAsDifferent + behind.report},
+		{name: "pull request could not compare", here: broken, prBase: behind, prBaseDir: prBaseDir, want: 2},
+		{name: "pull request behind, base could not compare", here: behind, prBase: broken, prBaseDir: prBaseDir, want: 2},
+	}
+	for _, tt := range tests {
+		var compared [][2]string
+		compare := func(dir, base string, out io.Writer) (int, error) {
+			compared = append(compared, [2]string{dir, base})
+			res := tt.here
+			if dir != "" {
+				res = tt.prBase
+			}
+			io.WriteString(out, res.report)
+			return res.differing, res.err
+		}
+		var stdout, stderr bytes.Buffer
+		got := check(tt.base, tt.prBaseDir, &stdout, &stderr, compare)
+		if got != tt.want {
+			t.Errorf("%s: exit code %d, want %d", tt.name, got, tt.want)
+		}
+		if want := tt.here.report + tt.wantAfterReport; stdout.String() != want {
+			t.Errorf("%s: stdout is %q, want %q", tt.name, &stdout, want)
+		}
+		if (got == 2) != (stderr.Len() > 0) {
+			t.Errorf("%s: exit code %d with %q on stderr, want an error there only with exit code 2", tt.name, got, &stderr)
+		}
+		// The current directory is compared first, with -base. The pull
+		// request's base is compared only when the current directory is
+		// behind, and by its own fork's version.
+		wantCompared := [][2]string{{"", tt.base}}
+		if tt.prBaseDir != "" && tt.here.differing > 0 {
+			wantCompared = append(wantCompared, [2]string{tt.prBaseDir, ""})
+		}
+		if !slices.Equal(compared, wantCompared) {
+			t.Errorf("%s: compared (directory, -base) %q, want %q", tt.name, compared, wantCompared)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	got := check("1.27.4", prBaseDir, &stdout, &stderr, func(string, string, io.Writer) (int, error) {
+		t.Error("-base with -pr-base-dir: compared, want an error before any comparison")
+		return 0, nil
+	})
+	if got != 2 || stdout.Len() > 0 || stderr.Len() == 0 {
+		t.Errorf("-base with -pr-base-dir: exit code %d, stdout %q, stderr %q; want 2 and only an error", got, &stdout, &stderr)
+	}
+}
+
+func TestGoVersionFrom(t *testing.T) {
+	tests := []struct {
+		dockerfile string
+		want       string
+		wantErr    bool
+	}{
+		{"# syntax=docker/dockerfile:1\n\nFROM golang:1.27.5@sha256:6db9523e AS build\nFROM debian:13-slim\n", "1.27.5", false},
+		{"FROM golang:1.28.0 AS build\n", "1.28.0", false},
+		{"FROM golang:1.28\n", "1.28", false},
+		// Only the digest differs from the first one.
+		{"FROM golang:1.27.5@sha256:69a66737 AS build\n", "1.27.5", false},
+		{"FROM debian:13-slim\n", "", true},
+		{"# FROM golang:1.27.5\nFROM debian:13-slim\n", "", true},
+		{"FROM golang:latest\n", "", true},
+	}
+	for _, tt := range tests {
+		got, err := goVersionFrom("Dockerfile", []byte(tt.dockerfile))
+		if got != tt.want || (err != nil) != tt.wantErr {
+			t.Errorf("goVersionFrom(%q) = %q, %v; want %q, error %t", tt.dockerfile, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
 
 func TestForkVersion(t *testing.T) {
 	tests := []struct {

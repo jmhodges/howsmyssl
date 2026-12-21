@@ -10,6 +10,13 @@
 //
 // It exits 0 when upstream is unchanged, 1 when it changed, and 2 when the
 // check itself could not be made.
+//
+// A new Go release puts the fork behind on every commit at once, so on a pull
+// request that alone says nothing about the pull request. With -pr-base-dir,
+// it also exits 0 when upstream changed but the commit the pull request is to
+// be merged into gets the same report, word for word, and it says so. The
+// report names the fork's Go version and the Go version the Dockerfile builds
+// with, so a pull request that moves either one doesn't get that pass.
 package main
 
 import (
@@ -41,62 +48,97 @@ var upstreamDirs = []string{
 
 func main() {
 	base := flag.String("base", "", "Go version to compare from, like 1.27.4 (default: the version of the tls<goversion> fork the main package imports)")
+	prBaseDir := flag.String("pr-base-dir", "", "directory holding a checkout of the commit a pull request is to be merged into. When the fork is behind and the report for that checkout is the same, the pull request did not put it behind, and the exit code is 0")
 	flag.Parse()
-	changed, err := run(*base, os.Stdout)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "tlsforkdrift:", err)
-		os.Exit(2)
-	}
-	if changed {
-		os.Exit(1)
-	}
+	os.Exit(check(*base, *prBaseDir, os.Stdout, os.Stderr, run))
 }
 
-func run(base string, out io.Writer) (changed bool, err error) {
+// check prints the report for the module in the current directory and returns
+// the exit code. compare is run, except in tests.
+func check(base, prBaseDir string, stdout, stderr io.Writer, compare func(dir, base string, out io.Writer) (differing int, err error)) int {
+	if base != "" && prBaseDir != "" {
+		fmt.Fprintln(stderr, "tlsforkdrift: -base and -pr-base-dir can't be used together: -base is used in place of the fork's version, so the two reports would always be the same")
+		return 2
+	}
+	var report bytes.Buffer
+	differing, err := compare("", base, io.MultiWriter(stdout, &report))
+	if err != nil {
+		fmt.Fprintln(stderr, "tlsforkdrift:", err)
+		return 2
+	}
+	if differing == 0 {
+		return 0
+	}
+	if prBaseDir == "" {
+		return 1
+	}
+	var baseReport bytes.Buffer
+	if _, err := compare(prBaseDir, "", &baseReport); err != nil {
+		fmt.Fprintf(stderr, "tlsforkdrift: for the pull request's base in %s: %v\n", prBaseDir, err)
+		return 2
+	}
+	if !bytes.Equal(report.Bytes(), baseReport.Bytes()) {
+		fmt.Fprintf(stdout, "\nThe commit this pull request is to be merged into gets a different report, so this run fails as it would on the default branch. That commit's report:\n\n%s", &baseReport)
+		return 1
+	}
+	fmt.Fprintf(stdout, "\n**This pull request did not put the fork behind, so this run passes.** The commit it is to be merged into gets the same report, with the same %d upstream differences listed above. The scheduled run on the default branch is the one that fails for them.\n", differing)
+	return 0
+}
+
+// run compares upstream for the fork that the module in dir imports, or for
+// the Go version base when it is given. dir "" is the current directory. It
+// returns how many differing upstream files it listed. A file that differs in
+// two newer releases is listed, and counted, for each.
+func run(dir, base string, out io.Writer) (differing int, err error) {
 	origin := "given with -base"
+	builtWith := ""
 	if base == "" {
 		origin = "which the crypto/tls fork was copied from"
-		imports, err := goOutput("", "list", "-mod=vendor", "-f", `{{join .Imports "\n"}}`, "github.com/jmhodges/howsmyssl")
+		imports, err := goOutput(dir, "list", "-mod=vendor", "-f", `{{join .Imports "\n"}}`, "github.com/jmhodges/howsmyssl")
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		base, err = forkVersion(strings.Fields(imports))
 		if err != nil {
-			return false, err
+			return 0, err
+		}
+		builtWith, err = dockerfileGoVersion(dir)
+		if err != nil {
+			return 0, err
 		}
 	}
 	// Run outside the module so its vendor directory and go.mod don't get a
 	// say in these lookups.
 	list, err := goOutput(os.TempDir(), "list", "-m", "-versions", "go")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	targets, err := newerReleases(base, strings.Fields(list))
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	if len(targets) == 0 {
 		fmt.Fprintf(out, "Go %s, %s, is the newest Go release. Nothing to compare.\n", base, origin)
-		return false, nil
+		return 0, nil
 	}
 	baseRoot, err := goroot(base)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	for _, target := range targets {
 		targetRoot, err := goroot(target)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		files, err := changedFiles(filepath.Join(baseRoot, "src"), filepath.Join(targetRoot, "src"))
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		if len(files) == 0 {
 			fmt.Fprintf(out, "Go %s leaves crypto/tls as it was in Go %s, %s. No re-fork is needed for it.\n\n", target, base, origin)
 			continue
 		}
-		changed = true
+		differing += len(files)
 		fmt.Fprintf(out, "Go %s changed crypto/tls since Go %s, %s. These upstream files differ:\n\n", target, base, origin)
 		for _, f := range files {
 			fmt.Fprintf(out, "- `%s`\n", f)
@@ -107,10 +149,41 @@ func run(base string, out io.Writer) (changed bool, err error) {
 		}
 		fmt.Fprint(out, "```\n\n")
 	}
-	if changed {
+	if differing > 0 {
+		// A re-fork is decided when the Go version in the Dockerfile moves,
+		// so the report says where that stands.
+		if builtWith != "" {
+			fmt.Fprintf(out, "The Dockerfile builds with Go %s.\n\n", builtWith)
+		}
 		fmt.Fprintf(out, "%s is the procedure for porting the fork to a newer Go.\n", procedureDoc)
 	}
-	return changed, nil
+	return differing, nil
+}
+
+var dockerfileFrom = regexp.MustCompile(`(?m)^FROM golang:([0-9][0-9.]*)`)
+
+// dockerfileGoVersion returns the Go version of the golang image that the
+// Dockerfile of the module in dir builds with, like 1.27.5. It is the version
+// .github/actions/setup-go-from-dockerfile installs.
+func dockerfileGoVersion(dir string) (string, error) {
+	gomod, err := goOutput(dir, "env", "GOMOD")
+	if err != nil {
+		return "", err
+	}
+	dockerfile := filepath.Join(filepath.Dir(strings.TrimSpace(gomod)), "Dockerfile")
+	content, err := os.ReadFile(dockerfile)
+	if err != nil {
+		return "", err
+	}
+	return goVersionFrom(dockerfile, content)
+}
+
+func goVersionFrom(dockerfile string, content []byte) (string, error) {
+	m := dockerfileFrom.FindSubmatch(content)
+	if m == nil {
+		return "", fmt.Errorf("no FROM golang:<version> line in %s", dockerfile)
+	}
+	return string(m[1]), nil
 }
 
 var forkImport = regexp.MustCompile(`^github\.com/jmhodges/howsmyssl/tls1([0-9]{2})([0-9]+)$`)
