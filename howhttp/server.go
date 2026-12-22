@@ -307,8 +307,9 @@ func (s *Server) serve(c *Conn) {
 }
 
 func (s *Server) serveH2(c *Conn) {
-	// h2mu serializes us with closeAllH2Conns. Holding it across both the
-	// inShutdown check and h2wg.Add ensures one of two orderings:
+	// h2mu serializes us with Shutdown's setting of inShutdown and with
+	// closeAllH2Conns. Holding it across both the inShutdown check and
+	// h2wg.Add ensures one of two orderings:
 	//   - we run before shutdown: c is in h2conns AND Add(1) has happened
 	//     before any closeAllH2Conns iteration or h2wg.Wait observation.
 	//   - we run after shutdown: we see inShutdown==true and bail.
@@ -354,7 +355,15 @@ func (s *Server) serveH2(c *Conn) {
 // Once Shutdown has been called, the server may not be reused; future
 // calls to Serve return http.ErrServerClosed.
 func (s *Server) Shutdown(ctx context.Context) error {
+	// Set inShutdown while holding h2mu, so that a serveH2 that read it as
+	// false has finished its h2wg.Add before we go on, and every later
+	// serveH2 reads it as true. Otherwise that Add can run alongside the
+	// h2wg.Wait below, which the race detector reports, or after it, which
+	// leaves a connection being served after Shutdown has returned. (Close
+	// gets the same from closeAllH2Conns, which takes h2mu before its Wait.)
+	s.h2mu.Lock()
 	s.inShutdown.Store(true)
+	s.h2mu.Unlock()
 	s.preemptServe()
 
 	// 1. Stop accepting new conns. The accept goroutine will close s.rl
