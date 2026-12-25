@@ -1185,3 +1185,107 @@ func logErrFromServer(t *testing.T, errCh chan error) {
 		}
 	}()
 }
+
+// A TLS 1.0 client that signals a fallback with TLS_FALLBACK_SCSV must be
+// refused (RFC 7507) even when it offers one of the CBC suites that
+// pickCipherSuite prefers for TLS 1.0 clients. Without the signal, the CBC
+// preference still applies.
+func TestFallbackSCSVAtTLS10(t *testing.T) {
+	const (
+		recordTypeAlert     = 21
+		recordTypeHandshake = 22
+		fallbackSCSV        = 0x5600
+		// ECDHE suite the server would otherwise prefer over the RSA CBC one.
+		ecdheSuite = tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+		cbcSuite   = tls.TLS_RSA_WITH_AES_128_CBC_SHA
+	)
+
+	// firstRecord sends a TLS 1.0 ClientHello offering suites and returns
+	// the type and body of the first record the server answers with.
+	firstRecord := func(t *testing.T, suites []uint16) (byte, []byte) {
+		t.Helper()
+		clientSide, serverSide := net.Pipe()
+		defer clientSide.Close()
+		srv := tls.Server(serverSide, serverConf)
+		go func() {
+			srv.Handshake()
+			serverSide.Close()
+		}()
+		clientSide.SetDeadline(time.Now().Add(5 * time.Second))
+
+		body := []byte{0x03, 0x01} // client_version: TLS 1.0
+		body = append(body, make([]byte, 32)...)
+		body = append(body, 0) // empty session id
+		body = append(body, byte(len(suites)*2>>8), byte(len(suites)*2))
+		for _, s := range suites {
+			body = append(body, byte(s>>8), byte(s))
+		}
+		body = append(body, 1, 0) // null compression only
+		// supported_groups (secp256r1) and ec_point_formats (uncompressed),
+		// so the ECDHE suite is one the server could pick.
+		body = append(body, 0, 14,
+			0, 10, 0, 4, 0, 2, 0, 23,
+			0, 11, 0, 2, 1, 0)
+		hello := []byte{1, 0, byte(len(body) >> 8), byte(len(body))}
+		hello = append(hello, body...)
+		record := []byte{recordTypeHandshake, 0x03, 0x01, byte(len(hello) >> 8), byte(len(hello))}
+		record = append(record, hello...)
+
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := clientSide.Write(record)
+			writeErr <- err
+		}()
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(clientSide, hdr); err != nil {
+			t.Fatalf("reading the server's first record header: %s", err)
+		}
+		resp := make([]byte, int(hdr[3])<<8|int(hdr[4]))
+		if _, err := io.ReadFull(clientSide, resp); err != nil {
+			t.Fatalf("reading the server's first record: %s", err)
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("writing the ClientHello: %s", err)
+		}
+		return hdr[0], resp
+	}
+
+	// serverHelloSuite pulls the chosen cipher suite out of a ServerHello.
+	serverHelloSuite := func(t *testing.T, typ byte, resp []byte) uint16 {
+		t.Helper()
+		if typ != recordTypeHandshake || len(resp) < 4+2+32+1 || resp[0] != 2 {
+			t.Fatalf("want a ServerHello, got record type %d: %x", typ, resp)
+		}
+		// handshake header, server_version, random, then the session id.
+		off := 4 + 2 + 32
+		off += 1 + int(resp[off])
+		if len(resp) < off+2 {
+			t.Fatalf("ServerHello too short: %x", resp)
+		}
+		return uint16(resp[off])<<8 | uint16(resp[off+1])
+	}
+
+	t.Run("FallbackRefused", func(t *testing.T) {
+		typ, resp := firstRecord(t, []uint16{ecdheSuite, cbcSuite, fallbackSCSV})
+		want := []byte{2, 86} // fatal, inappropriate_fallback
+		if typ != recordTypeAlert || !bytes.Equal(resp, want) {
+			t.Errorf("want alert record %x, got record type %d: %x", want, typ, resp)
+		}
+	})
+
+	t.Run("NoFallbackKeepsCBCPreference", func(t *testing.T) {
+		typ, resp := firstRecord(t, []uint16{ecdheSuite, cbcSuite})
+		if got := serverHelloSuite(t, typ, resp); got != cbcSuite {
+			t.Errorf("cipher suite: want %#04x, got %#04x", cbcSuite, got)
+		}
+	})
+
+	// Sanity check that the ECDHE suite is otherwise usable, so the subtest
+	// above shows the CBC preference and not a lack of choice.
+	t.Run("NoPreferredSuiteOffered", func(t *testing.T) {
+		typ, resp := firstRecord(t, []uint16{ecdheSuite})
+		if got := serverHelloSuite(t, typ, resp); got != ecdheSuite {
+			t.Errorf("cipher suite: want %#04x, got %#04x", ecdheSuite, got)
+		}
+	})
+}

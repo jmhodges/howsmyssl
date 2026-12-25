@@ -443,26 +443,6 @@ func supportsECDHE(c *Config, version uint16, supportedCurves []CurveID, support
 func (hs *serverHandshakeState) pickCipherSuite() error {
 	c := hs.c
 
-	// Added for howsmyssl's use
-	//
-	// For TLS 1.0 clients, try to select a CBC cipher for BEAST detection.
-	if c.vers <= VersionTLS10 {
-		beastSuites := []uint16{TLS_RSA_WITH_AES_128_CBC_SHA, TLS_RSA_WITH_AES_256_CBC_SHA, TLS_RSA_WITH_AES_128_CBC_SHA256}
-		for _, cs := range hs.clientHello.cipherSuites {
-			for _, bs := range beastSuites {
-				if cs == bs {
-					candidate := selectCipherSuite([]uint16{cs}, c.config.cipherSuites(false), hs.cipherSuiteOk)
-					if candidate != nil {
-						hs.suite = candidate
-						c.cipherSuite = candidate.id
-						c.ableToDetectNMinusOneSplitting = true
-						return nil
-					}
-				}
-			}
-		}
-	}
-
 	preferenceList := c.config.cipherSuites(isAESGCMPreferred(hs.clientHello.cipherSuites))
 
 	hs.suite = selectCipherSuite(preferenceList, hs.clientHello.cipherSuites, hs.cipherSuiteOk)
@@ -472,6 +452,29 @@ func (hs *serverHandshakeState) pickCipherSuite() error {
 			hs.clientHello.cipherSuites)
 	}
 	c.cipherSuite = hs.suite.id
+
+	// Added for howsmyssl's use
+	//
+	// For TLS 1.0 clients, try to select a CBC cipher for BEAST detection.
+	// This overrides the pick above instead of returning early so that the
+	// TLS_FALLBACK_SCSV check below still runs.
+	if c.vers <= VersionTLS10 {
+		beastSuites := []uint16{TLS_RSA_WITH_AES_128_CBC_SHA, TLS_RSA_WITH_AES_256_CBC_SHA, TLS_RSA_WITH_AES_128_CBC_SHA256}
+	beastSuiteSearch:
+		for _, cs := range hs.clientHello.cipherSuites {
+			for _, bs := range beastSuites {
+				if cs == bs {
+					candidate := selectCipherSuite([]uint16{cs}, c.config.cipherSuites(false), hs.cipherSuiteOk)
+					if candidate != nil {
+						hs.suite = candidate
+						c.cipherSuite = candidate.id
+						c.ableToDetectNMinusOneSplitting = true
+						break beastSuiteSearch
+					}
+				}
+			}
+		}
+	}
 
 	for _, id := range hs.clientHello.cipherSuites {
 		if id == TLS_FALLBACK_SCSV {
