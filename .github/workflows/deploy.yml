@@ -15,6 +15,13 @@ jobs:
   deploy:
     name: Deploy
     runs-on: ubuntu-latest
+    # The production environment's branch rule, a repository setting, lets
+    # only main use it: GitHub refuses this job on any other branch, the
+    # test_deploy_* and test-deploy-* ones that build_and_deploy.yml sends
+    # here included, until that rule names them too. Naming the environment
+    # also puts it in the Google sign-in token below, so the cloud side can
+    # accept tokens from this environment alone.
+    environment: production
     env:
       IMAGE: us-central1-docker.pkg.dev/personal-sites-1295/deploys/howsmyssl
     steps:

@@ -166,6 +166,10 @@ type Conn struct {
 	// logging. See errStats.count for the consumer side.
 	draining atomic.Bool
 
+	// memo is handed to handlers via SmuggledConnMemo so they can compute
+	// per-connection values once, instead of once per request.
+	memo ConnMemo
+
 	// readDeadlinePassed is set while the read deadline is one that was
 	// already in the past when it was set. net/http's HTTP/1.x server does
 	// that (with time.Unix(1, 0)) to stop its background read at the end
@@ -182,6 +186,26 @@ type Conn struct {
 	readErrCounted atomic.Bool
 
 	*connStats
+}
+
+// ConnMemo holds one value that is computed at most once per connection. It is
+// safe for concurrent use by the handlers of a connection's HTTP/2 streams.
+type ConnMemo struct {
+	once sync.Once
+	val  any
+}
+
+// Do calls f the first time it is called on m and returns f's result on that
+// and every later call. Concurrent callers block until the first f returns. If
+// f panics, later calls return nil.
+//
+// Everything that reads the returned value shares it, so callers must treat it
+// as read-only.
+func (m *ConnMemo) Do(f func() any) any {
+	m.once.Do(func() {
+		m.val = f()
+	})
+	return m.val
 }
 
 func (c *Conn) Read(b []byte) (int, error) {

@@ -2,6 +2,7 @@ package main
 
 var (
 	fewBitReason   = "uses keys smaller than 128 bits in its encryption"
+	ideaReason     = "uses IDEA which has a 64-bit block size and is vulnerable to the Sweet32 attack"
 	nullReason     = "specifies no encryption at all for the connection"
 	nullAuthReason = "is open to man-in-the-middle attacks because it does not authenticate the server"
 	weirdNSSReason = "was meant to die with SSL 3.0 and is of unknown safety"
@@ -18,6 +19,8 @@ var (
 //
 //	TLS_KRB5_EXPORT_WITH_DES_CBC_40_MD5	 40-bit encryption, export grade
 //	TLS_KRB5_EXPORT_WITH_DES_CBC_40_SHA	 40-bit encryption, export grade
+//	TLS_KRB5_EXPORT_WITH_RC2_CBC_40_MD5	 40-bit encryption, export grade
+//	TLS_KRB5_EXPORT_WITH_RC2_CBC_40_SHA	 40-bit encryption, export grade
 //	TLS_KRB5_EXPORT_WITH_RC4_40_MD5	     40-bit encryption, export grade
 //	TLS_KRB5_EXPORT_WITH_RC4_40_SHA	     40-bit encryption, export grade
 //	TLS_KRB5_WITH_DES_CBC_MD5	             56-bit encryption
@@ -52,6 +55,8 @@ var fewBitCipherSuites = map[string]bool{
 	"TLS_RSA_WITH_DES_CBC_SHA":                true,
 	"TLS_KRB5_EXPORT_WITH_DES_CBC_40_MD5":     true,
 	"TLS_KRB5_EXPORT_WITH_DES_CBC_40_SHA":     true,
+	"TLS_KRB5_EXPORT_WITH_RC2_CBC_40_MD5":     true,
+	"TLS_KRB5_EXPORT_WITH_RC2_CBC_40_SHA":     true,
 	"TLS_KRB5_EXPORT_WITH_RC4_40_MD5":         true,
 	"TLS_KRB5_EXPORT_WITH_RC4_40_SHA":         true,
 	"TLS_KRB5_WITH_DES_CBC_MD5":               true,
@@ -64,6 +69,26 @@ var fewBitCipherSuites = map[string]bool{
 	"TLS_RSA_EXPORT1024_WITH_RC2_CBC_56_MD5":  true,
 }
 
+// Cipher suites that use IDEA in CBC mode. IDEA has a 128-bit key but a
+// 64-bit block, so the Sweet32 attack on 3DES works on it as well. See
+// https://sweet32.info/
+//
+// Unlike the 3DES ones in sweet32CipherSuites, these count against a client
+// wherever they are in its list. 3DES is tolerated as a last resort because
+// TLS 1.0 and 1.1 made it mandatory to implement, so some servers have nothing
+// else. IDEA was never mandatory, and TLS 1.2 (RFC 5246) removed it. RFC 5469
+// keeps a record of the DES and IDEA suites and says why they are no longer
+// recommended.
+//
+// Generated with:
+//
+//	grep IDEA all_suites.go
+var ideaCipherSuites = map[string]bool{
+	"TLS_RSA_WITH_IDEA_CBC_SHA":  true,
+	"TLS_KRB5_WITH_IDEA_CBC_SHA": true,
+	"TLS_KRB5_WITH_IDEA_CBC_MD5": true,
+}
+
 // Cipher suites that offer no encryption.
 // Generated with:
 //
@@ -73,6 +98,9 @@ var fewBitCipherSuites = map[string]bool{
 // with the enable-ssl-trace option):
 //
 //	./openssl ciphers -v -stdname NULL | awk '{ print "\""$1"\": true," }' | sed 's/SSL/TLS/' | sort
+//
+// The two GOST ones are OpenSSL's names for 0x0082 and 0x0083, which its
+// ssl/s3_lib.c marks SSL_eNULL.
 var nullCipherSuites = map[string]bool{
 	"TLS_DHE_PSK_WITH_NULL_SHA":      true,
 	"TLS_DHE_PSK_WITH_NULL_SHA256":   true,
@@ -85,6 +113,8 @@ var nullCipherSuites = map[string]bool{
 	"TLS_ECDH_ECDSA_WITH_NULL_SHA":   true,
 	"TLS_ECDH_RSA_WITH_NULL_SHA":     true,
 	"TLS_ECDH_anon_WITH_NULL_SHA":    true,
+	"TLS_GOST2001-NULL-GOST94":       true,
+	"TLS_GOST94-NULL-GOST94":         true,
 	"TLS_NULL_WITH_NULL_NULL":        true,
 	"TLS_PSK_WITH_NULL_SHA":          true,
 	"TLS_PSK_WITH_NULL_SHA256":       true,
@@ -95,6 +125,8 @@ var nullCipherSuites = map[string]bool{
 	"TLS_RSA_WITH_NULL_MD5":          true,
 	"TLS_RSA_WITH_NULL_SHA":          true,
 	"TLS_RSA_WITH_NULL_SHA256":       true,
+	"TLS_SHA256_SHA256":              true, // RFC 9150, integrity only: no NULL in the name
+	"TLS_SHA384_SHA384":              true, // RFC 9150, integrity only: no NULL in the name
 }
 
 // Cipher suites that offer encryption, but no authentication, opening them up
@@ -165,6 +197,7 @@ var rc4CipherSuites = map[string]bool{
 	"TLS_RSA_EXPORT1024_WITH_RC4_56_SHA":     true,
 	"TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA": true,
 	"TLS_DHE_DSS_WITH_RC4_128_SHA":           true,
+	"TLS_RSA_EXPORT1024_WITH_RC4_56_MD5":     true,
 }
 
 var sweet32CipherSuites = map[string]bool{
