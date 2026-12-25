@@ -36,6 +36,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # On a pull request this checks out GitHub's merge of it into main.
+          # The pull request step below needs that merge's parents as well.
+          fetch-depth: 2
 
       - name: Set up Go
         uses: ./.github/actions/setup-go-from-dockerfile
@@ -45,6 +48,34 @@ jobs:
       # Exits 1 when they differ, which means the fork is behind upstream,
       # and 0 when they don't. The fork's own files are never read.
       - name: Compare upstream crypto/tls at the fork's Go version and the newest
+        if: github.event_name != 'pull_request'
         run: |
           set -o pipefail
           go run -mod=vendor ./cmd/tlsforkdrift | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # A new Go release puts the fork behind on main and on every pull
+      # request at once. The step above, which runs weekly and by hand but not
+      # on pull requests, is the alarm for that. On a pull request, a fork
+      # that is behind fails only when the report differs from the report for
+      # the commit on main it is merged into: that is, when the pull request
+      # itself changed which Go version the fork is from or the Go version of
+      # the Dockerfile's golang image. When the two reports are the same,
+      # this passes and the report's last paragraph says so.
+      - name: Compare the same on a pull request, and for the main it is merged into
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          # Stop here unless HEAD is GitHub's merge of this pull request, with
+          # the pull request's head as its second parent. The first parent is
+          # then the commit on main it was merged into. An event that is not a
+          # pull request names no head, and must never get as far as the
+          # comparison with -pr-base-dir, which can pass while the fork is
+          # behind.
+          if [ -z "$PR_HEAD_SHA" ] || [ "$(git rev-parse --verify HEAD^2)" != "$PR_HEAD_SHA" ]; then
+            echo "HEAD is not a merge of this pull request's head, \"$PR_HEAD_SHA\"." >&2
+            exit 2
+          fi
+          git worktree add --detach "$RUNNER_TEMP/pr-base" HEAD^1
+          go run -mod=vendor ./cmd/tlsforkdrift -pr-base-dir "$RUNNER_TEMP/pr-base" | tee -a "$GITHUB_STEP_SUMMARY"
