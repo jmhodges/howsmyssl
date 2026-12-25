@@ -264,6 +264,10 @@ SignatureAlgorithms []SignatureScheme
   suite the client offered so the connection is BEAST-observable, and set
   `c.ableToDetectNMinusOneSplitting = true` when one is chosen (loop over
   `TLS_RSA_WITH_AES_128_CBC_SHA`, `…_AES_256_CBC_SHA`, `…_AES_128_CBC_SHA256`).
+  Put the block after upstream's own pick and before upstream's
+  `TLS_FALLBACK_SCSV` loop, and have it override `hs.suite` and `c.cipherSuite`
+  without returning, so the RFC 7507 fallback check still runs for these
+  clients. `TestFallbackSCSVAtTLS10` in `tls_test.go` covers this.
 
 ### B5. Honor the `signature_algorithms` override (`handshake_client.go`)
 
