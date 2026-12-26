@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"expvar"
 	"io"
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,10 +24,63 @@ import (
 	zx509 "github.com/zmap/zcrypto/x509"
 )
 
-// preCutover is well before any rating cutover, so tests that don't
-// care about the date-based downgrades see the same behavior they did
-// before the cutovers existed.
-var preCutover = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+// postQuantumTestGroups is the supported_groups list of a zcrypto/tls test
+// client whose test is not about post-quantum key agreement. A client with no
+// post-quantum group is Bad for that alone, which would hide the rule the
+// test is about. X25519MLKEM768 is 0x11ec.
+func postQuantumTestGroups() []ztls.CurveID {
+	return []ztls.CurveID{0x11ec, ztls.X25519}
+}
+
+// forcedSuitesAtTLS13 returns the cipher suites of a zcrypto/tls test client
+// that sets ForceSuites and negotiates TLS 1.3: the suites the test asks for,
+// then the three TLS 1.3 suites zcrypto/tls implements. With ForceSuites,
+// zcrypto/tls sends its CipherSuites as they are and adds no TLS 1.3 suite of
+// its own, and the server refuses a TLS 1.3 handshake that lists none.
+func forcedSuitesAtTLS13(suites ...uint16) []uint16 {
+	return append(slices.Clone(suites),
+		ztls.TLS_AES_128_GCM_SHA256,
+		ztls.TLS_AES_256_GCM_SHA384,
+		ztls.TLS_CHACHA20_POLY1305_SHA256,
+	)
+}
+
+// withoutTLS13Suites returns the cipher suite names of a report without the
+// TLS 1.3 ones. A zcrypto/tls test client that negotiates TLS 1.3 lists them
+// after the suites its test is about: see forcedSuitesAtTLS13.
+func withoutTLS13Suites(names []string) []string {
+	tls13Names := make(map[string]bool)
+	for id := range tls13Suites {
+		tls13Names[allCipherSuites[id]] = true
+	}
+	out := []string{}
+	for _, name := range names {
+		if !tls13Names[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// wantPostQuantum stops a test whose client was meant to list a post-quantum
+// group and didn't: its rating would no longer show the rule it is about.
+func wantPostQuantum(t *testing.T, ci *clientInfo) {
+	t.Helper()
+	if !ci.PostQuantumKeyAgreement {
+		t.Fatalf("PostQuantumKeyAgreement: want true, so that the rule under test alone decides the rating, got false (groups %v)", ci.GivenNamedGroups)
+	}
+}
+
+// wantTLS13WithPostQuantum stops a test whose client was meant to be
+// reported as TLS 1.3 with a post-quantum group, and so Bad for neither its
+// version nor its key agreement, and wasn't.
+func wantTLS13WithPostQuantum(t *testing.T, ci *clientInfo) {
+	t.Helper()
+	wantPostQuantum(t, ci)
+	if ci.TLSVersion != "TLS 1.3" {
+		t.Fatalf("TLSVersion: want TLS 1.3, so that the rule under test alone decides the rating, got %s", ci.TLSVersion)
+	}
+}
 
 func TestBEASTVuln(t *testing.T) {
 	t.Run("TLS10OnlyCBC", func(t *testing.T) {
@@ -36,7 +91,7 @@ func TestBEASTVuln(t *testing.T) {
 		}
 
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		if ci.BEASTVuln {
 			t.Errorf("TLS 1.0, CBC suite, ClientInfo: BEASTVuln should be false because Go mitigates the BEAST attack even on TLS 1.0")
 		}
@@ -54,7 +109,7 @@ func TestBEASTVuln(t *testing.T) {
 			CipherSuites: []uint16{tls.TLS_RSA_WITH_RC4_128_SHA},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		if ci.BEASTVuln {
 			t.Errorf("TLS 1.0, no CBC suites, ClientInfo: BEASTVuln should be false because Go mitigates the BEAST attack even on TLS 1.0")
 		}
@@ -69,7 +124,7 @@ func TestBEASTVuln(t *testing.T) {
 		}
 
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		if ci.BEASTVuln {
 			t.Errorf("TLS 1.2+, no CBC suites, ClientInfo: BEASTVuln should be false because Go mitigates the BEAST attack even on TLS 1.0")
 		}
@@ -85,7 +140,7 @@ func TestBEASTVuln(t *testing.T) {
 func TestGoDefaultIsOkay(t *testing.T) {
 	clientConf := &tls.Config{}
 	c := connect(t, clientConf)
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 	t.Logf("%#v", ci)
 
 	if ci.Rating != okay {
@@ -107,7 +162,7 @@ func TestGoDefaultIsOkay(t *testing.T) {
 func TestTLS13OnlyIsEphemeral(t *testing.T) {
 	clientConf := &tls.Config{MinVersion: tls.VersionTLS13}
 	c := connect(t, clientConf)
-	ci := pullClientInfo(c, preCutover)
+	ci := pullClientInfo(c)
 	t.Logf("%#v", ci)
 
 	for _, s := range ci.GivenCipherSuites {
@@ -126,11 +181,6 @@ func TestTLS13OnlyIsEphemeral(t *testing.T) {
 	}
 	if ci.Rating != okay {
 		t.Errorf("Rating: want %s, got %s", okay, ci.Rating)
-	}
-	// The TLS 1.2 and post-quantum cutovers must not touch this client.
-	atBad := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
-	if ci := pullClientInfo(c, atBad); ci.Rating != okay {
-		t.Errorf("Rating after the cutovers: want %s, got %s", okay, ci.Rating)
 	}
 }
 
@@ -193,7 +243,9 @@ func TestSweet32(t *testing.T) {
 	// GREASE, etc. In order to support testing this behavior, we use the
 	// zcrypto/tls client with ForceSuites: true so that the client sends the
 	// meta ciphersuites we ask for without dropping them like the client
-	// usually would.
+	// usually would. It negotiates TLS 1.3, with the TLS 1.3 ciphersuites
+	// after the ones we ask for (see forcedSuitesAtTLS13), and lists a
+	// post-quantum group, so that the ciphersuites alone decide each rating.
 	greaseCS := uint16(0x0A0A)
 	renegCS := uint16(0x00FF)
 	tests := []sweetTest{
@@ -265,29 +317,169 @@ func TestSweet32(t *testing.T) {
 		t.Run(strconv.Itoa(i),
 			func(t *testing.T) {
 				clientConf := &ztls.Config{
-					MaxVersion:   ztls.VersionTLS12,
-					CipherSuites: st.suites,
-					ForceSuites:  true,
+					CipherSuites:     forcedSuitesAtTLS13(st.suites...),
+					ForceSuites:      true,
+					CurvePreferences: postQuantumTestGroups(),
 				}
 				c := connectZtls(t, clientConf)
-				ci := pullClientInfo(c, preCutover)
+				ci := pullClientInfo(c)
 				t.Logf("#%d, %#v", i, ci)
+				wantTLS13WithPostQuantum(t, ci)
 
 				if ci.Rating != st.rating {
 					t.Errorf("#%d, Go client rating: want %s, got %s", i, st.rating, ci.Rating)
 				}
-				if len(ci.GivenCipherSuites) != len(st.suites) {
+				if given := withoutTLS13Suites(ci.GivenCipherSuites); len(given) != len(st.suites) {
 					suites := []string{}
 					for _, cs := range st.suites {
 						suites = append(suites, allCipherSuites[cs])
 					}
-					t.Errorf("#%d, num cipher suites given: want %d, got %d (%v, %v)", i, len(st.suites), len(ci.GivenCipherSuites), suites, ci.GivenCipherSuites)
+					t.Errorf("#%d, num cipher suites given before the TLS 1.3 ones: want %d, got %d (%v, %v)", i, len(st.suites), len(given), suites, ci.GivenCipherSuites)
+				}
+				if len(ci.GivenCipherSuites) == len(st.suites) {
+					t.Errorf("#%d, want the client's TLS 1.3 cipher suites after the %d asked for, got %v", i, len(st.suites), ci.GivenCipherSuites)
 				}
 				if !cmp.Equal(st.expected, ci.InsecureCipherSuites) {
 					t.Errorf("#%d, insecure cipher suites found: want %s, got %s", i, st.expected, ci.InsecureCipherSuites)
 				}
 			},
 		)
+	}
+}
+
+// TestSweet32FallbackSCSV checks that TLS_FALLBACK_SCSV (RFC 7507) is treated
+// like the other signalling values in the Sweet32 check: it is not a cipher
+// suite, so 3DES suites followed only by it are still last in the client's
+// preference order.
+func TestSweet32FallbackSCSV(t *testing.T) {
+	const (
+		greaseCS   = 0x0A0A
+		renegCS    = 0x00FF
+		fallbackCS = 0x5600
+	)
+	// The client negotiates TLS 1.3, as the real clients that send
+	// TLS_FALLBACK_SCSV to this server do, and lists a post-quantum group, so
+	// that the ciphersuites alone decide each rating. The TLS 1.3 ciphersuites
+	// come after the ones we ask for (see forcedSuitesAtTLS13).
+	tests := []struct {
+		name     string
+		rating   rating
+		suites   []uint16
+		expected map[string][]string
+	}{
+		{
+			"3DESThenFallback",
+			okay,
+			[]uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA, ztls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA, fallbackCS},
+			map[string][]string{},
+		},
+		{
+			"3DESThenOtherSignalsAndFallback",
+			okay,
+			[]uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA, ztls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA, greaseCS, renegCS, fallbackCS},
+			map[string][]string{},
+		},
+		{
+			"3DESThenRealSuiteThenFallback",
+			bad,
+			[]uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, ztls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, fallbackCS},
+			map[string][]string{
+				"TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA": {sweet32Reason},
+			},
+		},
+		{
+			"3DESThenFallbackThenRealSuite",
+			bad,
+			[]uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, ztls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA, fallbackCS, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+			map[string][]string{
+				"TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA": {sweet32Reason},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConf := &ztls.Config{
+				CipherSuites:     forcedSuitesAtTLS13(tc.suites...),
+				ForceSuites:      true,
+				CurvePreferences: postQuantumTestGroups(),
+			}
+			c := connectZtls(t, clientConf)
+			if got := c.ConnectionState().Version; got != tls.VersionTLS13 {
+				t.Fatalf("negotiated version: want %#04x, got %#04x", tls.VersionTLS13, got)
+			}
+			ci := pullClientInfo(c)
+			t.Logf("%#v", ci)
+			wantTLS13WithPostQuantum(t, ci)
+
+			if ci.Rating != tc.rating {
+				t.Errorf("rating: want %s, got %s", tc.rating, ci.Rating)
+			}
+			if given := withoutTLS13Suites(ci.GivenCipherSuites); len(given) != len(tc.suites) {
+				t.Errorf("num cipher suites given before the TLS 1.3 ones: want %d, got %d (%v)", len(tc.suites), len(given), ci.GivenCipherSuites)
+			}
+			if !cmp.Equal(tc.expected, ci.InsecureCipherSuites) {
+				t.Errorf("insecure cipher suites found: want %s, got %s", tc.expected, ci.InsecureCipherSuites)
+			}
+		})
+	}
+}
+
+// TestSweet32FallbackSCSVSavedRetries rates ClientHellos that real iOS
+// clients sent when they retried a failed first connection: each lists its
+// 3DES suites last, then TLS_FALLBACK_SCSV. The hellos were captured on
+// GitHub's macOS runners against this server, byte for byte, and are parsed
+// here with the server's own parser:
+//
+//   - testdata/hellos/ios17.5-safari-fallback-retry.hex: Safari on an iOS
+//     17.5 simulator, after its first connection stalled. It offers no
+//     post-quantum group, and rates Bad for that alone.
+//   - testdata/hellos/ios26.5-urlsession-fallback-retry.hex: URLSession on
+//     an iOS 26.5 simulator, after its first connection was closed.
+//
+// Both negotiated TLS 1.3. Neither hello should be flagged for 3DES.
+func TestSweet32FallbackSCSVSavedRetries(t *testing.T) {
+	tests := []struct {
+		file        string
+		postQuantum bool
+		rating      rating
+	}{
+		{"ios17.5-safari-fallback-retry.hex", false, bad},
+		{"ios26.5-urlsession-fallback-retry.hex", true, okay},
+	}
+	for _, tc := range tests {
+		t.Run(tc.file, func(t *testing.T) {
+			b, err := os.ReadFile("testdata/hellos/" + tc.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := tls.ConnFromClientHelloForTesting(raw, tls.VersionTLS13)
+			if err != nil {
+				t.Fatal(err)
+			}
+			suites := c.ConnectionState().ClientCipherSuites
+			if len(suites) < 2 || suites[len(suites)-1] != 0x5600 || suites[len(suites)-2] != 0x000A {
+				t.Fatalf("saved hello doesn't end its suites with TLS_RSA_WITH_3DES_EDE_CBC_SHA then TLS_FALLBACK_SCSV: %#04x", suites)
+			}
+			ci := pullClientInfo(c)
+			if len(ci.InsecureCipherSuites) != 0 {
+				t.Errorf("insecure cipher suites: want none, got %v", ci.InsecureCipherSuites)
+			}
+			if ci.PostQuantumKeyAgreement != tc.postQuantum {
+				t.Errorf("PostQuantumKeyAgreement: want %t, got %t", tc.postQuantum, ci.PostQuantumKeyAgreement)
+			}
+			// Nothing but the key agreement may rate either hello below
+			// okay, so the rating says what the suites did to it.
+			if ci.TLSVersion != "TLS 1.3" || !ci.EphemeralKeysSupported || ci.TLSCompressionSupported || ci.UnknownCipherSuiteSupported || ci.BEASTVuln {
+				t.Errorf("want nothing but the key agreement that could rate below okay, got %#v", ci)
+			}
+			if ci.Rating != tc.rating {
+				t.Errorf("rating: want %s, got %s", tc.rating, ci.Rating)
+			}
+		})
 	}
 }
 
@@ -305,23 +497,24 @@ func TestRegisteredSuitesAreKnown(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// ForceSuites makes the zcrypto client send the suite even
-			// though it can't negotiate it. The ECDHE suite is there so the
-			// handshake completes and ephemeral keys are seen.
+			// though it can't negotiate it. The client is at TLS 1.3 with
+			// a post-quantum group, so that nothing else rates it.
 			clientConf := &ztls.Config{
-				MaxVersion:   ztls.VersionTLS12,
-				CipherSuites: []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
-				ForceSuites:  true,
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
+				ForceSuites:      true,
+				CurvePreferences: postQuantumTestGroups(),
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
 			t.Logf("%#v", ci)
+			wantTLS13WithPostQuantum(t, ci)
 
 			if ci.UnknownCipherSuiteSupported {
 				t.Errorf("UnknownCipherSuiteSupported: want false, got true")
 			}
 			want := []string{"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", tc.name}
-			if !cmp.Equal(want, ci.GivenCipherSuites) {
-				t.Errorf("GivenCipherSuites: want %v, got %v", want, ci.GivenCipherSuites)
+			if got := withoutTLS13Suites(ci.GivenCipherSuites); !cmp.Equal(want, got) {
+				t.Errorf("GivenCipherSuites before the TLS 1.3 ones: want %v, got %v", want, got)
 			}
 			if len(ci.InsecureCipherSuites) != 0 {
 				t.Errorf("InsecureCipherSuites: want none, got %v", ci.InsecureCipherSuites)
@@ -387,7 +580,7 @@ func TestPostQuantumDetection(t *testing.T) {
 			CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519},
 		}
 		c := connectZtls(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		if !ci.PostQuantumKeyAgreement {
@@ -415,7 +608,7 @@ func TestPostQuantumDetection(t *testing.T) {
 				CurvePreferences: []ztls.CurveID{ztls.X25519, tc.id},
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
 			t.Logf("%#v", ci)
 
 			if !ci.PostQuantumKeyAgreement {
@@ -444,7 +637,7 @@ func TestPostQuantumDetection(t *testing.T) {
 				CurvePreferences: tc.groups,
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
 			t.Logf("%#v", ci)
 
 			if ci.PostQuantumKeyAgreement {
@@ -461,7 +654,7 @@ func TestPostQuantumDetection(t *testing.T) {
 			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		if ci.PostQuantumKeyAgreement {
@@ -486,7 +679,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			MaxVersion: tls.VersionTLS13,
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		if len(ci.GivenSignatureAlgorithms) == 0 {
@@ -525,7 +718,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		if ci.GivenSignatureAlgorithms == nil {
 			t.Errorf("GivenSignatureAlgorithms: want non-nil slice, got nil")
 		}
@@ -548,7 +741,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		want := []string{"rsa_pkcs1_sha256", "rsa_pss_rsae_sha384"}
@@ -568,7 +761,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		want := []string{"GREASE_0A", "rsa_pkcs1_sha256", "GREASE_1A"}
@@ -589,7 +782,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		want := []string{"mldsa44", "mldsa65", "mldsa87", "rsa_pkcs1_sha256"}
@@ -611,7 +804,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		want := []string{"rsa_pkcs1_sha256_legacy", "bign-with-hbelt", "slhdsa_sha2_128s", "slhdsa_shake_256f", "rsa_pkcs1_sha256"}
@@ -631,7 +824,7 @@ func TestGivenSignatureAlgorithms(t *testing.T) {
 			},
 		}
 		c := connect(t, clientConf)
-		ci := pullClientInfo(c, preCutover)
+		ci := pullClientInfo(c)
 		t.Logf("%#v", ci)
 
 		want := []string{"Unknown signature scheme: 0x07ff", "rsa_pkcs1_sha256"}
@@ -655,14 +848,16 @@ func TestIntegrityOnlyTLS13Suites(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// ForceSuites makes the zcrypto/tls client offer a suite it
-			// doesn't implement. The server picks the first one.
+			// doesn't implement. At TLS 1.3 and with a post-quantum group
+			// listed, the suite alone makes the client Bad.
 			clientConf := &ztls.Config{
-				MaxVersion:   ztls.VersionTLS12,
-				CipherSuites: []uint16{ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite},
-				ForceSuites:  true,
+				CipherSuites:     forcedSuitesAtTLS13(ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305, tc.suite),
+				ForceSuites:      true,
+				CurvePreferences: postQuantumTestGroups(),
 			}
 			c := connectZtls(t, clientConf)
-			ci := pullClientInfo(c, preCutover)
+			ci := pullClientInfo(c)
+			wantTLS13WithPostQuantum(t, ci)
 
 			want := map[string][]string{tc.name: {nullReason}}
 			if !cmp.Equal(want, ci.InsecureCipherSuites) {
@@ -693,42 +888,88 @@ func TestNullCipherSuitesMatchesAllCipherSuites(t *testing.T) {
 	}
 }
 
-func TestRatingCutovers(t *testing.T) {
-	// Reference instants. These match the constants in client_info.go.
-	beforeImprovable := time.Date(2026, 6, 13, 23, 59, 0, 0, time.UTC)
-	atImprovable := time.Date(2026, 6, 14, 17, 0, 0, 0, time.UTC)
-	atBad := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
-
+// TLS 1.2 and older are Bad for the version alone, and a client that lists
+// no post-quantum group is Bad for that alone. Neither depends on the date:
+// both rules had dated cutovers in 2026, and both dates have passed.
+func TestRatingVersionAndPostQuantum(t *testing.T) {
 	t.Run("TLS12MaxNonPQ", func(t *testing.T) {
-		// TLS 1.2 max, no post-quantum named group. Both signals
-		// degrade in lockstep, so the overall rating tracks them.
+		// TLS 1.2 max, no post-quantum named group.
 		clientConf := &tls.Config{
 			MaxVersion:       tls.VersionTLS12,
 			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
 		}
 		c := connect(t, clientConf)
 
-		for _, tc := range []struct {
-			name       string
-			now        time.Time
-			wantRating rating
-		}{
-			{"BeforeImprovable", beforeImprovable, okay},
-			{"AtImprovable", atImprovable, improvable},
-			{"AtBad", atBad, bad},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ci := pullClientInfo(c, tc.now)
-				if ci.Rating != tc.wantRating {
-					t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
-				}
-			})
+		ci := pullClientInfo(c)
+		if ci.PostQuantumKeyAgreement {
+			t.Fatalf("PostQuantumKeyAgreement: want false, got true")
+		}
+		if ci.Rating != bad {
+			t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
 		}
 	})
 
-	t.Run("TLS11Max", func(t *testing.T) {
-		// TLS 1.1 max client. Already Improvable today; goes Bad at
-		// the December cutover alongside TLS 1.2.
+	// The clients below that list an ML-KEM group have nothing else wrong
+	// with them but their version, so it is the version that makes them Bad.
+	for _, tc := range []struct {
+		name        string
+		conf        *ztls.Config
+		wantVersion string
+	}{
+		{
+			// The suites are the ones zcrypto/tls offers by default up
+			// to TLS 1.2, in the order it sends them.
+			name: "TLS12MaxWithPQ",
+			conf: fxOldTLSPQConfig(
+				[]uint16{ztls.VersionTLS12, ztls.VersionTLS11, ztls.VersionTLS10},
+				ztls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+				ztls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+				ztls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				ztls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+				ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+				ztls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+				ztls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+				ztls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+				ztls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+				ztls.TLS_RSA_WITH_AES_128_CBC_SHA,
+				ztls.TLS_RSA_WITH_AES_256_CBC_SHA,
+				ztls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+				ztls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			),
+			wantVersion: "TLS 1.2",
+		},
+		{
+			name:        "TLS11MaxWithPQ",
+			conf:        fxOldTLSPQConfig([]uint16{ztls.VersionTLS11}, ztls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA),
+			wantVersion: "TLS 1.1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := connectZtls(t, tc.conf)
+
+			ci := pullClientInfo(c)
+			t.Logf("%#v", ci)
+			if !ci.PostQuantumKeyAgreement {
+				t.Fatalf("PostQuantumKeyAgreement: want true, got false")
+			}
+			if ci.TLSVersion != tc.wantVersion {
+				t.Fatalf("TLSVersion: want %s, got %s", tc.wantVersion, ci.TLSVersion)
+			}
+			if !ci.EphemeralKeysSupported || ci.TLSCompressionSupported || ci.UnknownCipherSuiteSupported || ci.BEASTVuln || len(ci.InsecureCipherSuites) != 0 {
+				t.Fatalf("want nothing but the version that rates below okay, got %#v", ci)
+			}
+			if ci.Rating != bad {
+				t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
+			}
+		})
+	}
+
+	t.Run("TLS11MaxNonPQ", func(t *testing.T) {
+		// TLS 1.1 max client from Go, which lists no post-quantum group
+		// below TLS 1.3.
 		clientConf := &tls.Config{
 			MinVersion:   tls.VersionTLS11,
 			MaxVersion:   tls.VersionTLS11,
@@ -736,78 +977,45 @@ func TestRatingCutovers(t *testing.T) {
 		}
 		c := connect(t, clientConf)
 
-		for _, tc := range []struct {
-			name       string
-			now        time.Time
-			wantRating rating
-		}{
-			{"BeforeImprovable", beforeImprovable, improvable},
-			{"AtImprovable", atImprovable, improvable},
-			{"AtBad", atBad, bad},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ci := pullClientInfo(c, tc.now)
-				if ci.Rating != tc.wantRating {
-					t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
-				}
-			})
-		}
-	})
-
-	t.Run("TLS12MaxWithPQ", func(t *testing.T) {
-		// TLS 1.2 max client that also advertises an ML-KEM group. The
-		// version cutover still drives the overall rating to bad even
-		// though the PQ signal is healthy.
-		clientConf := &ztls.Config{
-			MaxVersion:       ztls.VersionTLS12,
-			CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519},
-		}
-		c := connectZtls(t, clientConf)
-
-		ci := pullClientInfo(c, atBad)
-		if !ci.PostQuantumKeyAgreement {
-			t.Fatalf("PostQuantumKeyAgreement: want true, got false")
-		}
+		ci := pullClientInfo(c)
 		if ci.Rating != bad {
 			t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
 		}
 	})
 
 	t.Run("TLS13NonPQ", func(t *testing.T) {
-		// TLS 1.3 client without ML-KEM. Only the PQ cutover drives the
-		// rating; the version is fine.
+		// TLS 1.3 client without ML-KEM. The version is fine, and nothing
+		// else is wrong with it: the missing post-quantum group alone
+		// makes it Bad.
 		clientConf := &tls.Config{
 			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
 		}
 		c := connect(t, clientConf)
 
-		for _, tc := range []struct {
-			name       string
-			now        time.Time
-			wantRating rating
-		}{
-			{"BeforeImprovable", beforeImprovable, okay},
-			{"AtImprovable", atImprovable, improvable},
-			{"AtBad", atBad, bad},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ci := pullClientInfo(c, tc.now)
-				if ci.Rating != tc.wantRating {
-					t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
-				}
-			})
+		ci := pullClientInfo(c)
+		t.Logf("%#v", ci)
+		if ci.PostQuantumKeyAgreement {
+			t.Fatalf("PostQuantumKeyAgreement: want false, got true")
+		}
+		if ci.TLSVersion != "TLS 1.3" {
+			t.Fatalf("TLSVersion: want TLS 1.3, got %s", ci.TLSVersion)
+		}
+		if !ci.EphemeralKeysSupported || ci.TLSCompressionSupported || ci.UnknownCipherSuiteSupported || ci.BEASTVuln || len(ci.InsecureCipherSuites) != 0 {
+			t.Fatalf("want nothing but the key agreement that rates below okay, got %#v", ci)
+		}
+		if ci.Rating != bad {
+			t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
 		}
 	})
 
 	t.Run("TLS13WithPQ", func(t *testing.T) {
-		// Modern client: TLS 1.3 and ML-KEM. The cutovers must never
-		// degrade this client's rating.
+		// Modern client: TLS 1.3 and ML-KEM.
 		clientConf := &ztls.Config{
 			CurvePreferences: []ztls.CurveID{0x11ec, ztls.X25519},
 		}
 		c := connectZtls(t, clientConf)
 
-		ci := pullClientInfo(c, atBad)
+		ci := pullClientInfo(c)
 		if !ci.PostQuantumKeyAgreement {
 			t.Fatalf("PostQuantumKeyAgreement: want true, got false")
 		}
@@ -818,7 +1026,7 @@ func TestRatingCutovers(t *testing.T) {
 
 	// A TLS 1.3 client whose only post-quantum group is one of the newer
 	// ML-KEM hybrids is rated exactly as one with the standard
-	// X25519MLKEM768 is, at every cutover.
+	// X25519MLKEM768 is.
 	standardHybrid := connectZtls(t, &ztls.Config{
 		CurvePreferences: []ztls.CurveID{ztls.X25519, 0x11ec},
 	})
@@ -827,27 +1035,16 @@ func TestRatingCutovers(t *testing.T) {
 			c := connectZtls(t, &ztls.Config{
 				CurvePreferences: []ztls.CurveID{ztls.X25519, h.id},
 			})
-			for _, tc := range []struct {
-				name string
-				now  time.Time
-			}{
-				{"BeforeImprovable", beforeImprovable},
-				{"AtImprovable", atImprovable},
-				{"AtBad", atBad},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					ci := pullClientInfo(c, tc.now)
-					if !ci.PostQuantumKeyAgreement {
-						t.Errorf("PostQuantumKeyAgreement: want true, got false")
-					}
-					if ci.Rating != okay {
-						t.Errorf("Rating: want %s, got %s", okay, ci.Rating)
-					}
-					std := pullClientInfo(standardHybrid, tc.now)
-					if ci.Rating != std.Rating {
-						t.Errorf("Rating: want the standard hybrid's %s, got %s", std.Rating, ci.Rating)
-					}
-				})
+			ci := pullClientInfo(c)
+			if !ci.PostQuantumKeyAgreement {
+				t.Errorf("PostQuantumKeyAgreement: want true, got false")
+			}
+			if ci.Rating != okay {
+				t.Errorf("Rating: want %s, got %s", okay, ci.Rating)
+			}
+			std := pullClientInfo(standardHybrid)
+			if ci.Rating != std.Rating {
+				t.Errorf("Rating: want the standard hybrid's %s, got %s", std.Rating, ci.Rating)
 			}
 		})
 	}
@@ -859,58 +1056,15 @@ func TestRatingCutovers(t *testing.T) {
 			CurvePreferences: []ztls.CurveID{ztls.X25519, 0x6399, 0x639a},
 		})
 
-		for _, tc := range []struct {
-			name       string
-			now        time.Time
-			wantRating rating
-		}{
-			{"BeforeImprovable", beforeImprovable, okay},
-			{"AtImprovable", atImprovable, improvable},
-			{"AtBad", atBad, bad},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ci := pullClientInfo(c, tc.now)
-				if ci.PostQuantumKeyAgreement {
-					t.Errorf("PostQuantumKeyAgreement: want false, got true")
-				}
-				if ci.Rating != tc.wantRating {
-					t.Errorf("Rating: want %s, got %s", tc.wantRating, ci.Rating)
-				}
-			})
+		ci := pullClientInfo(c)
+		if ci.PostQuantumKeyAgreement {
+			t.Errorf("PostQuantumKeyAgreement: want false, got true")
 		}
-	})
-
-	t.Run("CutoverFlags", func(t *testing.T) {
-		// The template branches its prose on these booleans, so make
-		// sure they flip at the configured instants regardless of what
-		// the handshake looks like.
-		c := connect(t, &tls.Config{})
-
-		for _, tc := range []struct {
-			name                 string
-			now                  time.Time
-			wantImprovablePassed bool
-			wantBadPassed        bool
-		}{
-			{"BeforeImprovable", beforeImprovable, false, false},
-			{"AtImprovable", atImprovable, true, false},
-			{"AtBad", atBad, true, true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ci := pullClientInfo(c, tc.now)
-				if ci.TLS12ImprovableCutoverPassed != tc.wantImprovablePassed {
-					t.Errorf("TLS12ImprovableCutoverPassed: want %t, got %t", tc.wantImprovablePassed, ci.TLS12ImprovableCutoverPassed)
-				}
-				if ci.TLS12BadCutoverPassed != tc.wantBadPassed {
-					t.Errorf("TLS12BadCutoverPassed: want %t, got %t", tc.wantBadPassed, ci.TLS12BadCutoverPassed)
-				}
-				if ci.NoPQImprovableCutoverPassed != tc.wantImprovablePassed {
-					t.Errorf("NoPQImprovableCutoverPassed: want %t, got %t", tc.wantImprovablePassed, ci.NoPQImprovableCutoverPassed)
-				}
-				if ci.NoPQBadCutoverPassed != tc.wantBadPassed {
-					t.Errorf("NoPQBadCutoverPassed: want %t, got %t", tc.wantBadPassed, ci.NoPQBadCutoverPassed)
-				}
-			})
+		if ci.TLSVersion != "TLS 1.3" {
+			t.Fatalf("TLSVersion: want TLS 1.3, got %s", ci.TLSVersion)
+		}
+		if ci.Rating != bad {
+			t.Errorf("Rating: want %s, got %s", bad, ci.Rating)
 		}
 	})
 }
@@ -940,6 +1094,13 @@ func init() {
 	rootCAZtls = zcerts[0]
 }
 
+// tlsTestHandshakeTimeout bounds the dial plus TLS handshake in connect and
+// connectZtls, and their wait for the server side's answer. It's generous
+// because a loaded or shared CI machine can stall a handshake for far longer
+// than the few milliseconds it usually takes, and a slow handshake isn't a
+// fault in howsmyssl. A broken one still fails within this bound.
+const tlsTestHandshakeTimeout = 5 * time.Second
+
 func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 	clientConf.ServerName = "localhost"
 
@@ -964,8 +1125,10 @@ func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 		recv []byte
 		conn *howhttp.Conn
 	}
-	ch := make(chan connRes)
-	errCh := make(chan error)
+	// Buffered so the server goroutine can always finish, even after the
+	// client side has already failed the test.
+	ch := make(chan connRes, 1)
+	errCh := make(chan error, 1)
 	go func() {
 		c, err := li.Accept()
 		if err != nil {
@@ -979,21 +1142,15 @@ func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 		tc := c.(*howhttp.Conn)
 		ch <- connRes{recv: b, conn: tc}
 	}()
-	var c *tls.Conn
-	for i := range 10 {
-		d := &net.Dialer{
-			Timeout: 500 * time.Millisecond,
-		}
-		c, err = tls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
-		if err == nil {
-			break
-		} else {
-			t.Logf("unable to connect on attempt %d: %s", i, err)
-			time.Sleep(100 * time.Millisecond)
-		}
+	// One dial, no retries: the server side accepts only once, so a retry
+	// after a slow handshake could only ever see a closed listener.
+	d := &net.Dialer{
+		Timeout: tlsTestHandshakeTimeout,
 	}
+	c, err := tls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
 	if err != nil {
 		logErrFromServer(t, errCh)
+		li.Close()
 		t.Fatalf("Dial: %s", err)
 	}
 	defer c.Close()
@@ -1011,7 +1168,7 @@ func connect(t *testing.T, clientConf *tls.Config) *tls.Conn {
 		if !bytes.Equal(cr.recv, sent) {
 			t.Fatalf("expected bytes %#v, got %#v", string(sent), string(cr.recv))
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(tlsTestHandshakeTimeout):
 		t.Fatalf("timed out")
 	}
 	return cr.conn.Conn
@@ -1038,8 +1195,10 @@ func connectZtls(t *testing.T, clientConf *ztls.Config) *tls.Conn {
 		recv []byte
 		conn *howhttp.Conn
 	}
-	ch := make(chan connRes)
-	errCh := make(chan error)
+	// Buffered so the server goroutine can always finish, even after the
+	// client side has already failed the test.
+	ch := make(chan connRes, 1)
+	errCh := make(chan error, 1)
 	go func() {
 		c, err := li.Accept()
 		if err != nil {
@@ -1053,21 +1212,15 @@ func connectZtls(t *testing.T, clientConf *ztls.Config) *tls.Conn {
 		tc := c.(*howhttp.Conn)
 		ch <- connRes{recv: b, conn: tc}
 	}()
-	var c *ztls.Conn
-	for i := range 10 {
-		d := &net.Dialer{
-			Timeout: 500 * time.Millisecond,
-		}
-		c, err = ztls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
-		if err == nil {
-			break
-		} else {
-			t.Logf("unable to connect on attempt %d: %s", i, err)
-			time.Sleep(100 * time.Millisecond)
-		}
+	// One dial, no retries: the server side accepts only once, so a retry
+	// after a slow handshake could only ever see a closed listener.
+	d := &net.Dialer{
+		Timeout: tlsTestHandshakeTimeout,
 	}
+	c, err := ztls.DialWithDialer(d, "tcp", li.Addr().String(), clientConf)
 	if err != nil {
 		logErrFromServer(t, errCh)
+		li.Close()
 		t.Fatalf("Dial: %s", err)
 	}
 	defer c.Close()
@@ -1085,7 +1238,7 @@ func connectZtls(t *testing.T, clientConf *ztls.Config) *tls.Conn {
 		if !bytes.Equal(cr.recv, sent) {
 			t.Fatalf("expected bytes %#v, got %#v", string(sent), string(cr.recv))
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(tlsTestHandshakeTimeout):
 		t.Fatalf("timed out")
 	}
 	return cr.conn.Conn

@@ -1,8 +1,8 @@
-// +build amd64,!noasm
+//go:build (amd64 || arm64) && !purego
 
 package sip13
 
-//go:generate go run asm.go -out sip13_amd64.s
+//go:generate go run -modfile=tools.mod _avo/asm.go -arch amd64,arm64 -out sip13.s
 //go:noescape
 
 func Sum64(k0, k1 uint64, p []byte) uint64

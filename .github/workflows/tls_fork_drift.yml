@@ -1,0 +1,81 @@
+name: TLS fork drift
+on:
+  # Go releases come out whether or not this repository changes, so the
+  # weekly run is the one that matters most.
+  schedule:
+    - cron: "17 6 * * 3"
+  workflow_dispatch:
+  # Pull requests only when they change the fork, the Go version (the
+  # Dockerfile's FROM line), the procedure, or the check itself.
+  #
+  # This is deliberately not a required check and has no merge_group
+  # trigger. A check that is skipped by a paths filter never reports, so
+  # requiring it would leave pull requests and merge queue entries waiting
+  # forever, and a new Go release should never be able to block a deploy.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "tls[0-9]*/**"
+      - "Dockerfile"
+      - "docs/FORKING_CRYPTO_TLS.md"
+      - "cmd/tlsforkdrift/**"
+      - ".github/actions/setup-go-from-dockerfile/**"
+      - ".github/workflows/tls_fork_drift.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: TLS fork drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # On a pull request this checks out GitHub's merge of it into main.
+          # The pull request step below needs that merge's parents as well.
+          fetch-depth: 2
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go-from-dockerfile
+
+      # Compares Go's own crypto/tls at the Go version the tls<goversion>
+      # fork was copied from with Go's own crypto/tls at the newest release.
+      # Exits 1 when they differ, which means the fork is behind upstream,
+      # and 0 when they don't. The fork's own files are never read.
+      - name: Compare upstream crypto/tls at the fork's Go version and the newest
+        if: github.event_name != 'pull_request'
+        run: |
+          set -o pipefail
+          go run -mod=vendor ./cmd/tlsforkdrift | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # A new Go release puts the fork behind on main and on every pull
+      # request at once. The step above, which runs weekly and by hand but not
+      # on pull requests, is the alarm for that. On a pull request, a fork
+      # that is behind fails only when the report differs from the report for
+      # the commit on main it is merged into: that is, when the pull request
+      # itself changed which Go version the fork is from or the Go version of
+      # the Dockerfile's golang image. When the two reports are the same,
+      # this passes and the report's last paragraph says so.
+      - name: Compare the same on a pull request, and for the main it is merged into
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          # Stop here unless HEAD is GitHub's merge of this pull request, with
+          # the pull request's head as its second parent. The first parent is
+          # then the commit on main it was merged into. An event that is not a
+          # pull request names no head, and must never get as far as the
+          # comparison with -pr-base-dir, which can pass while the fork is
+          # behind.
+          if [ -z "$PR_HEAD_SHA" ] || [ "$(git rev-parse --verify HEAD^2)" != "$PR_HEAD_SHA" ]; then
+            echo "HEAD is not a merge of this pull request's head, \"$PR_HEAD_SHA\"." >&2
+            exit 2
+          fi
+          git worktree add --detach "$RUNNER_TEMP/pr-base" HEAD^1
+          go run -mod=vendor ./cmd/tlsforkdrift -pr-base-dir "$RUNNER_TEMP/pr-base" | tee -a "$GITHUB_STEP_SUMMARY"
