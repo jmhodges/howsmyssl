@@ -217,7 +217,10 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
-	log.Printf("Booting HTTPS on %s and HTTP on %s", *httpsAddr, *httpAddr)
+	// The addresses are the listeners' own, so that a port of 0 is logged as
+	// the port that was bound. TestClientStatsInMain reads the HTTPS one from
+	// this line.
+	log.Printf("Booting HTTPS on %s and HTTP on %s", tlsListener.Addr(), plaintextListener.Addr())
 	go func() {
 		err := httpsSrv.Serve()
 		if err != nil && err != http.ErrServerClosed {

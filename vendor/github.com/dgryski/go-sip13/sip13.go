@@ -1,4 +1,4 @@
-// +build !amd64 noasm
+//go:build !(amd64 || arm64) || purego
 
 package sip13
 
@@ -8,17 +8,13 @@ import (
 )
 
 func Sum64(k0, k1 uint64, b []byte) uint64 {
-	return Sum64Str(k0, k1, unsafeB2S(b))
+	return Sum64Str(k0, k1, unsafe.String(unsafe.SliceData(b), len(b)))
 }
 
 func readUint64(b string) uint64 {
 	_ = b[7] // bounds check hint to compiler; see golang.org/issue/14808
 	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
 		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
-}
-
-func unsafeB2S(b []byte) string {
-	return *(*string)(unsafe.Pointer(&b))
 }
 
 func Sum64Str(k0, k1 uint64, p string) uint64 {
