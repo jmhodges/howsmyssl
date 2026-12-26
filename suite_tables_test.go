@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-
 	ztls "github.com/zmap/zcrypto/tls"
 )
 
@@ -204,28 +202,51 @@ func TestGREASESuites(t *testing.T) {
 	}
 }
 
-// tls13Suites, which decides whether a client can get a TLS 1.3 handshake,
-// has exactly the five suites of RFC 8446.
+// tls13Suites, which decides whether a client can get a TLS 1.3 handshake
+// and which suites the Sweet32 check looks past after 3DES, has every TLS 1.3
+// suite of IANA's registry: the five of RFC 8446 and the sixteen registered
+// since. The TLS 1.2 GOST suites of RFC 9189, 0xC100 to 0xC102, are not in it.
 func TestTLS13Suites(t *testing.T) {
-	want := []string{
-		"TLS_AES_128_GCM_SHA256",
-		"TLS_AES_256_GCM_SHA384",
-		"TLS_CHACHA20_POLY1305_SHA256",
-		"TLS_AES_128_CCM_SHA256",
-		"TLS_AES_128_CCM_8_SHA256",
+	want := map[uint16]string{
+		0x1301: "TLS_AES_128_GCM_SHA256",
+		0x1302: "TLS_AES_256_GCM_SHA384",
+		0x1303: "TLS_CHACHA20_POLY1305_SHA256",
+		0x1304: "TLS_AES_128_CCM_SHA256",
+		0x1305: "TLS_AES_128_CCM_8_SHA256",
+		0x1306: "TLS_AEGIS_256_SHA512",
+		0x1307: "TLS_AEGIS_128L_SHA256",
+		0x006E: "TLS_ASCONAEAD128_ASCONHASH256",
+		0x006F: "TLS_ASCONAEAD128_SHA256",
+		0x0070: "TLS_AES_128_GCM_ASCONHASH256",
+		0x0071: "TLS_AES_128_CCM_ASCONHASH256",
+		0x0072: "TLS_BELT_CHE256_BELT_HASH",
+		0x0073: "TLS_BASH_PRG_AE2561_BASH256",
+		0x00C6: "TLS_SM4_GCM_SM3",
+		0x00C7: "TLS_SM4_CCM_SM3",
+		0xC0B4: "TLS_SHA256_SHA256",
+		0xC0B5: "TLS_SHA384_SHA384",
+		0xC103: "TLS_GOSTR341112_256_WITH_KUZNYECHIK_MGM_L",
+		0xC104: "TLS_GOSTR341112_256_WITH_MAGMA_MGM_L",
+		0xC105: "TLS_GOSTR341112_256_WITH_KUZNYECHIK_MGM_S",
+		0xC106: "TLS_GOSTR341112_256_WITH_MAGMA_MGM_S",
 	}
-	var got []string
-	for _, ci := range []uint16{0x1301, 0x1302, 0x1303, 0x1304, 0x1305} {
+	for ci, name := range want {
 		if !tls13Suites[ci] {
-			t.Errorf("%#04x: not in tls13Suites", ci)
+			t.Errorf("%#04x %s: not in tls13Suites", ci, name)
 		}
-		got = append(got, allCipherSuites[ci])
+		if got := allCipherSuites[ci]; got != name {
+			t.Errorf("allCipherSuites[%#04x]: want %s, got %q", ci, name, got)
+		}
 	}
-	if !cmp.Equal(want, got) {
-		t.Errorf("names of 0x1301 to 0x1305: want %v, got %v", want, got)
+	for ci := range tls13Suites {
+		if _, ok := want[ci]; !ok {
+			t.Errorf("%#04x %s: in tls13Suites, and not one of the %d TLS 1.3 suites this test knows", ci, allCipherSuites[ci], len(want))
+		}
 	}
-	if len(tls13Suites) != len(want) {
-		t.Errorf("tls13Suites: want %d suites, got %d", len(want), len(tls13Suites))
+	for _, ci := range []uint16{0xC100, 0xC101, 0xC102} {
+		if tls13Suites[ci] {
+			t.Errorf("%#04x %s: a TLS 1.2 suite, and in tls13Suites", ci, allCipherSuites[ci])
+		}
 	}
 }
 

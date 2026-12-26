@@ -46,16 +46,18 @@ func forcedSuitesAtTLS13(suites ...uint16) []uint16 {
 }
 
 // withoutTLS13Suites returns the cipher suite names of a report without the
-// TLS 1.3 ones. A zcrypto/tls test client that negotiates TLS 1.3 lists them
-// after the suites its test is about: see forcedSuitesAtTLS13.
+// three TLS 1.3 ones that forcedSuitesAtTLS13 adds, wherever they stand. A
+// zcrypto/tls test client that negotiates TLS 1.3 lists those three after the
+// suites its test is about. Any other TLS 1.3 suite stays in: a test that
+// lists one asked for it.
 func withoutTLS13Suites(names []string) []string {
-	tls13Names := make(map[string]bool)
-	for id := range tls13Suites {
-		tls13Names[allCipherSuites[id]] = true
+	forced := make(map[string]bool)
+	for _, id := range forcedSuitesAtTLS13() {
+		forced[allCipherSuites[id]] = true
 	}
 	out := []string{}
 	for _, name := range names {
-		if !tls13Names[name] {
+		if !forced[name] {
 			out = append(out, name)
 		}
 	}
@@ -284,7 +286,7 @@ func TestSweet32(t *testing.T) {
 	// whichever TLS 1.3 suite it is: one for each document that registered
 	// some.
 	for _, tls13CS := range []uint16{
-		0x1301, // TLS_AES_128_GCM_SHA256
+		0x1304, // TLS_AES_128_CCM_SHA256
 		0x006E, // TLS_ASCONAEAD128_ASCONHASH256
 		0x00C6, // TLS_SM4_GCM_SM3
 		0x1306, // TLS_AEGIS_256_SHA512
