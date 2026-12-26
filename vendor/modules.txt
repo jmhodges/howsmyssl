@@ -112,10 +112,10 @@ github.com/googleapis/gax-go/v2/internallog
 github.com/googleapis/gax-go/v2/internallog/grpclog
 github.com/googleapis/gax-go/v2/internallog/internal
 github.com/googleapis/gax-go/v2/iterator
-# github.com/weppos/publicsuffix-go v0.50.4
-## explicit; go 1.24.0
+# github.com/weppos/publicsuffix-go v0.50.5-0.20261219100423-ba5e096c09bd
+## explicit; go 1.26.0
 github.com/weppos/publicsuffix-go/publicsuffix
-# github.com/zmap/zcrypto v0.0.0-20261213052429-1fa98b28a39b
+# github.com/zmap/zcrypto v0.0.0-20261221231705-ba7ada0b0900
 ## explicit; go 1.27.0
 github.com/zmap/zcrypto/cryptobyte
 github.com/zmap/zcrypto/cryptobyte/asn1

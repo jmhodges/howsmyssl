@@ -52,10 +52,10 @@ github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 h1:GFCKgm
 github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10/go.mod h1:t/avpk3KcrXxUnYOhZhMXJlSEyie6gQbtLq5NM3loB8=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/weppos/publicsuffix-go v0.50.4 h1:5I+2DJPcr6Rouaw+/YuD37rrMTT0vaRd1t9WrpGpANQ=
-github.com/weppos/publicsuffix-go v0.50.4/go.mod h1:/rOa781xBykZhHK/I3QeHo92qdDKVmKZKF7s8qAEM/4=
-github.com/zmap/zcrypto v0.0.0-20261213052429-1fa98b28a39b h1:TrH5QZHQQARqal0viHgzI8Ue9x5M5il7LmuBjKBVLDU=
-github.com/zmap/zcrypto v0.0.0-20261213052429-1fa98b28a39b/go.mod h1:0CUQtlW66SKJwY3Ib2eg9pgAfGO/KCX4oJepCMSwig8=
+github.com/weppos/publicsuffix-go v0.50.5-0.20261219100423-ba5e096c09bd h1:6j/BfmCJo738wRn7h74OEyCFG8mDKVi2M7p+M4H8rSY=
+github.com/weppos/publicsuffix-go v0.50.5-0.20261219100423-ba5e096c09bd/go.mod h1:k6LBE+dtXZT/kVUtuCsH7JltrJi4KJu35a0dTVuZ+ag=
+github.com/zmap/zcrypto v0.0.0-20261221231705-ba7ada0b0900 h1:gKLJQgcuqMn61cByWsrXWq5e+owh7zDO8wcVzwGqb4w=
+github.com/zmap/zcrypto v0.0.0-20261221231705-ba7ada0b0900/go.mod h1:N65LVhW43w4wbAktT+peC0iUO+RBOL4mtOn8qAV80Ns=
 go.opencensus.io v0.24.0 h1:y73uSU6J157QMP2kn2r30vwW1A2W2WFwSCGnAVxeaD0=
 go.opencensus.io v0.24.0/go.mod h1:vNK8G9p7aAivkbmorf4v+7Hgx+Zs0yY+0fOtgBfjQKo=
 go.opentelemetry.io/auto/sdk v1.2.2 h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9AEE=
