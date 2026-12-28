@@ -85,17 +85,7 @@ func TestServeH2BailsWhenShuttingDown(t *testing.T) {
 // serveH2 has nothing between its check and its Add for a test to hold on
 // to, so the test stands in for it by holding h2mu itself.
 func TestShutdownWaitsForH2Registration(t *testing.T) {
-	li := &pipeListener{
-		conf:  &tls.Config{},
-		stats: newHandshakeStats(new(expvar.Map).Init()),
-		ch:    make(chan net.Conn),
-		done:  make(chan struct{}),
-	}
-	s, err := NewServer(li, http.NotFoundHandler())
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(func() { s.Close() })
+	s, _ := newPipeServer(t, &tls.Config{})
 
 	// The first half of serveH2.
 	s.h2mu.Lock()
@@ -143,15 +133,15 @@ func TestShutdownWaitsForH2Registration(t *testing.T) {
 }
 
 // newPipeServer returns a Server on a pipeListener. Its Serve is not called,
-// so nothing accepts connections for it, and its Shutdown has nothing to
-// drain but what the test itself hands to serveH2.
+// so nothing accepts connections for it, which is why its listener has no
+// counters, and its Shutdown has nothing to drain but what the test itself
+// hands to serveH2.
 func newPipeServer(t *testing.T, conf *tls.Config) (*Server, *pipeListener) {
 	t.Helper()
 	li := &pipeListener{
-		conf:  conf,
-		stats: newHandshakeStats(new(expvar.Map).Init()),
-		ch:    make(chan net.Conn),
-		done:  make(chan struct{}),
+		conf: conf,
+		ch:   make(chan net.Conn),
+		done: make(chan struct{}),
 	}
 	s, err := NewServer(li, http.NotFoundHandler())
 	if err != nil {
@@ -159,6 +149,27 @@ func newPipeServer(t *testing.T, conf *tls.Config) (*Server, *pipeListener) {
 	}
 	t.Cleanup(func() { s.Close() })
 	return s, li
+}
+
+// oneConnListener is a net.Listener for a single Accept, which returns its
+// one connection.
+type oneConnListener struct{ c net.Conn }
+
+func (l oneConnListener) Accept() (net.Conn, error) { return l.c, nil }
+func (l oneConnListener) Close() error              { return nil }
+func (l oneConnListener) Addr() net.Addr            { return &net.TCPAddr{} }
+
+// listenerConn returns c wrapped as a Listener's Accept wraps it: in a Conn
+// that carries the Listener's counters, which a Conn can't be used without.
+// A test that gets its Conn here does not have to name the counters or the
+// Conn field that holds them.
+func listenerConn(t *testing.T, c *tls.Conn) *Conn {
+	t.Helper()
+	nc, err := NewListener(oneConnListener{c}, new(expvar.Map).Init()).Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	return nc.(*Conn)
 }
 
 // stopOutranRegistration starts stop, which is to lock and unlock mu once on
@@ -321,7 +332,7 @@ func TestShutdownAfterH2RegistrationHasNoRace(t *testing.T) {
 	// writes, since net.Pipe has no buffer.
 	serverEnd, clientEnd := net.Pipe()
 	defer clientEnd.Close()
-	conn := &Conn{Conn: tls.Server(serverEnd, li.conf), handshakeStats: li.stats}
+	conn := listenerConn(t, tls.Server(serverEnd, li.conf))
 	client := origtls.Client(clientEnd, &origtls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{"h2"},
