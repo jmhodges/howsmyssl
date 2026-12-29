@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/logging"
 
@@ -90,15 +91,15 @@ func (oa *originAllower) Allow(r *http.Request) (string, bool) {
 		DetectedDomain:     "",
 		DetectedFullDomain: "",
 		Allowed:            false,
-		APIKey:             apiKey,
+		APIKey:             loggableString(apiKey),
 		Headers: headers{
-			Origin:    origin,
-			Referrer:  referrer,
-			UserAgent: userAgent,
+			Origin:    loggableString(origin),
+			Referrer:  loggableString(referrer),
+			UserAgent: loggableString(userAgent),
 		},
 	}
 	defer func() {
-		go oa.countRequest(entry, r, remoteIP)
+		go oa.countRequest(entry, loggableRequest(r), remoteIP)
 	}()
 
 	if origin == "" && referrer == "" {
@@ -210,6 +211,82 @@ func (oa *originAllower) countRequest(entry *apiLogEntry, r *http.Request, remot
 	if !entry.Allowed {
 		oa.topKOfflistDomains.Insert(entry.DetectedDomain, 1)
 	}
+}
+
+// maxLoggedStringBytes is the most of any one string from a request that is
+// sent to Cloud Logging. Cloud Logging refuses a log entry above 256 KB, and
+// Go's HTTP servers take a megabyte of request line and headers, nearly all
+// of which one header may fill. A log entry holds ten strings that come from
+// the request, so at 4 KB each no request makes an entry of more than about
+// 42 KB.
+const maxLoggedStringBytes = 4 << 10
+
+// isLoggableString reports whether s can be sent to Cloud Logging as it is.
+func isLoggableString(s string) bool {
+	return len(s) <= maxLoggedStringBytes && utf8.ValidString(s)
+}
+
+// loggableString returns s as it can be sent to Cloud Logging: cut at
+// maxLoggedStringBytes, and with U+FFFD in place of bytes that aren't UTF-8.
+// The Cloud Logging client can't send a log entry that holds such a byte.
+func loggableString(s string) string {
+	if isLoggableString(s) {
+		return s
+	}
+	if len(s) > maxLoggedStringBytes {
+		s = s[:maxLoggedStringBytes]
+	}
+	// That cut can fall inside a character, which leaves bytes for ToValidUTF8
+	// to replace, and its replacements can make s too long again.
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) > maxLoggedStringBytes {
+		end := maxLoggedStringBytes
+		for !utf8.RuneStart(s[end]) {
+			end--
+		}
+		s = s[:end]
+	}
+	return s
+}
+
+// loggedHeaders are the headers whose values the Cloud Logging client copies
+// from a request into its log entry. It reads Traceparent as well, but takes
+// from it only a trace and a span of a set length, in hexadecimal.
+var loggedHeaders = []string{"User-Agent", "Referer", "X-Cloud-Trace-Context"}
+
+// loggableRequest returns r as the Cloud Logging client can send it. The
+// client puts a request's method, protocol, URL and loggedHeaders in the log
+// entry at any length, and replaces bytes that aren't UTF-8 only in the URL,
+// each with a U+FFFD that is three bytes long. An entry that holds a byte
+// that isn't UTF-8 can't be sent, and one that is too large is refused.
+// Worse, the client sends entries in batches, and one such entry fails its
+// whole batch, so the entries of other clients' requests would be lost with
+// it. So each of those strings is logged as loggableString returns it. r
+// itself is not changed.
+func loggableRequest(r *http.Request) *http.Request {
+	loggedURL := r.URL.String()
+	asItIs := isLoggableString(r.Method) && isLoggableString(r.Proto) && isLoggableString(loggedURL)
+	for _, name := range loggedHeaders {
+		asItIs = asItIs && isLoggableString(r.Header.Get(name))
+	}
+	if asItIs {
+		return r
+	}
+
+	logged := r.Clone(r.Context())
+	logged.Method = loggableString(r.Method)
+	logged.Proto = loggableString(r.Proto)
+	if !isLoggableString(loggedURL) {
+		// What is left of a cut URL may not parse as one. An Opaque is
+		// written out as it is.
+		logged.URL = &url.URL{Opaque: loggableString(loggedURL)}
+	}
+	for _, name := range loggedHeaders {
+		if v := r.Header.Get(name); !isLoggableString(v) {
+			logged.Header.Set(name, loggableString(v))
+		}
+	}
+	return logged
 }
 
 // maxDomainLength is the longest a domain name can be when written out, by
