@@ -622,6 +622,31 @@ func parseTagAndLength(bytes []byte, initOffset int) (ret tagAndLength, offset i
 	return
 }
 
+// sliceCapChunk is the most memory sliceCapWithSize lets a caller allocate
+// up front for a slice whose length comes from untrusted input.
+const sliceCapChunk = 10 << 20
+
+// sliceCapWithSize returns the capacity to use when allocating a slice of c
+// elements of the given size, or -1 if c elements of that size cannot exist.
+// The result is capped so that at most sliceCapChunk bytes are allocated up
+// front; the slice must then be grown with append. It is a copy of Go's
+// internal/saferio.SliceCapWithSize.
+func sliceCapWithSize(size, c uint64) int {
+	if int64(c) < 0 || c != uint64(int(c)) {
+		return -1
+	}
+	if size > 0 && c > (1<<64-1)/size {
+		return -1
+	}
+	if c*size > sliceCapChunk {
+		c = sliceCapChunk / size
+		if c == 0 {
+			c = 1
+		}
+	}
+	return int(c)
+}
+
 // parseSequenceOf is used for SEQUENCE OF and SET OF values. It tries to parse
 // a number of ASN.1 values from the given byte slice and returns them as a
 // slice of Go values of the given type.
@@ -663,10 +688,21 @@ func parseSequenceOf(bytes []byte, sliceType reflect.Type, elemType reflect.Type
 		offset += t.length
 		numElements++
 	}
-	ret = reflect.MakeSlice(sliceType, numElements, numElements)
+	// Do not trust numElements for the allocation: an element can be a few
+	// bytes of input (an empty SEQUENCE is two) but a much larger Go value,
+	// so a payload that is going to fail to parse could make us allocate
+	// many times its own size.
+	elemSize := uint64(elemType.Size())
+	safeCap := sliceCapWithSize(elemSize, uint64(numElements))
+	if safeCap < 0 {
+		err = SyntaxError{fmt.Sprintf("%s slice too big: %d elements of %d bytes", elemType.Kind(), numElements, elemSize)}
+		return
+	}
+	ret = reflect.MakeSlice(sliceType, 0, safeCap)
 	params := fieldParameters{}
 	offset := 0
 	for i := 0; i < numElements; i++ {
+		ret = reflect.Append(ret, reflect.Zero(elemType))
 		offset, err = parseField(ret.Index(i), bytes, offset, params)
 		if err != nil {
 			return

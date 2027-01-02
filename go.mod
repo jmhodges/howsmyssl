@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/logging v1.22.0
 	github.com/dgryski/go-topk v0.0.0-20191119021947-593b4f2374c9
 	github.com/google/go-cmp v0.7.0
-	github.com/zmap/zcrypto v0.0.0-20261213052429-1fa98b28a39b
+	github.com/zmap/zcrypto v0.0.0-20261221231705-ba7ada0b0900
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.38.0
@@ -29,7 +29,7 @@ require (
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.26 // indirect
 	github.com/googleapis/gax-go/v2 v2.27.1 // indirect
-	github.com/weppos/publicsuffix-go v0.50.4 // indirect
+	github.com/weppos/publicsuffix-go v0.50.5-0.20261219100423-ba5e096c09bd // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0 // indirect
