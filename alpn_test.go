@@ -18,8 +18,12 @@ import (
 // server refuses any other connection. A client on older TLS or a weaker
 // suite that offers both h2 and http/1.1 must get HTTP/1.1, and so an
 // answer, as these are the clients the site is for.
+//
+// The server here has session tickets switched on, which production doesn't,
+// so that the second connection at TLS 1.1 and 1.2 is a resumed one: for a
+// resumed handshake the fork picks the protocol in a place of its own.
 func TestWeakTLSClientsOfferingH2GetHTTP1(t *testing.T) {
-	conf := makeTLSConfig("config/development_cert.pem", "config/development_key.pem")
+	conf := ticketIssuingTLSConfig()
 	am := &allowMaps{
 		AllowTheseDomains: make(map[string]bool),
 		AllowSubdomainsOn: make(map[string]bool),

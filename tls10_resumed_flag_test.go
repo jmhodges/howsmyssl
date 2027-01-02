@@ -40,8 +40,18 @@ func (sc *countingZSessionCache) Get(key string) (*ztls.ClientSessionState, bool
 	return s, ok
 }
 
+// ticketIssuingTLSConfig is the production TLS config with session tickets
+// switched back on. Production resumes no session (see makeTLSConfig), but
+// the fork's edits on the resumption path are still there, and a test of them
+// needs a server that hands out a ticket and takes it back.
+func ticketIssuingTLSConfig() *tls.Config {
+	conf := makeTLSConfig("config/development_cert.pem", "config/development_key.pem")
+	conf.SessionTicketsDisabled = false
+	return conf
+}
+
 // serverHandshakeWith runs one handshake of the fork's server, under the
-// production TLS config, against the given client and returns what each side
+// given TLS config, against the given client and returns what each side
 // saw. The client keeps reading until the server closes, so that it takes in
 // a TLS 1.3 ticket before the next connection.
 func serverHandshakeWith(t *testing.T, conf *tls.Config, client func(net.Conn) (any, io.Reader, error)) (tls.ConnectionState, any) {
@@ -73,10 +83,11 @@ func serverHandshakeWith(t *testing.T, conf *tls.Config, client func(net.Conn) (
 // fork's TLS 1.0 resumption edit in tls1274/handshake_server.go. At TLS 1.0
 // the server must do a full handshake even when offered a valid ticket, and
 // its ConnectionState must say so: DidResume false, the curve of this
-// handshake and not the ticket's, and a TLSUnique. At TLS 1.1 and up the
-// server must still resume, and agree with the client that it did.
+// handshake and not the ticket's, and a TLSUnique. At TLS 1.1 and up a
+// server with session tickets on must still resume, and agree with the client
+// that it did.
 func TestTLS10FullHandshakeIsNotReportedResumed(t *testing.T) {
-	conf := makeTLSConfig("config/development_cert.pem", "config/development_key.pem")
+	conf := ticketIssuingTLSConfig()
 	rsaCBC := uint16(stdtls.TLS_RSA_WITH_AES_128_CBC_SHA)
 	ecdheCBC := uint16(stdtls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA)
 	ecdheGCM := uint16(stdtls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
@@ -142,7 +153,7 @@ func TestTLS10FullHandshakeIsNotReportedResumed(t *testing.T) {
 // client without extended master secret (zcrypto's leaves it off), where a
 // server that wrongly thinks it resumed reports no TLSUnique at all.
 func TestTLS10FullHandshakeWithoutEMSKeepsTLSUnique(t *testing.T) {
-	conf := makeTLSConfig("config/development_cert.pem", "config/development_key.pem")
+	conf := ticketIssuingTLSConfig()
 	cache := &countingZSessionCache{ClientSessionCache: ztls.NewLRUClientSessionCache(4)}
 	dial := func(c net.Conn) (any, io.Reader, error) {
 		cl := ztls.Client(c, &ztls.Config{
