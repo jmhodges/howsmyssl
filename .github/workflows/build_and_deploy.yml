@@ -22,14 +22,56 @@ jobs:
   build:
     name: Build
     uses: ./.github/workflows/go.yml
-  deploy:
+  # Deploy jobs wait in the "production" line one at a time, and a job joins
+  # that line when its own build ends, not when its commit landed. So when two
+  # commits land seconds apart and the older one's build ends last, the older
+  # one's deploy takes the newer one's place in the line, or runs after it,
+  # and production stays on the older commit until the next merge. This job
+  # keeps such a commit out of the line: once its branch holds a newer commit,
+  # that commit's own run does the deploy, and its image has this change too.
+  #
+  # It has to be a job before the deploy, not a step inside it. A deploy job
+  # that joined the line and then skipped its steps would already have pushed
+  # the newer commit's waiting deploy out, and nothing would be deployed.
+  newest:
+    name: Still the newest commit
     needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      still_newest: ${{ steps.compare.outputs.still_newest }}
+    steps:
+      # Asks GitHub how many commits the branch holds that this one lacks.
+      # Only a clear "one or more" stops the deploy. If the question fails,
+      # so does this job, and the run goes red without deploying.
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=$(jq -rn --arg name "$GITHUB_REF_NAME" '$name | @uri')
+          newer_commits=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${branch}" --jq '.ahead_by')
+          if [[ ! "$newer_commits" =~ ^[0-9]+$ ]]; then
+            echo "could not count the commits ${GITHUB_REF_NAME} holds beyond ${GITHUB_SHA}: got '${newer_commits}'"
+            exit 1
+          fi
+          if [ "$newer_commits" -eq 0 ]; then
+            echo "${GITHUB_REF_NAME} holds no commit newer than ${GITHUB_SHA}"
+            echo "still_newest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "${GITHUB_REF_NAME} holds ${newer_commits} newer commit(s) than ${GITHUB_SHA}: leaving the deploy to the newest one's run"
+            echo "still_newest=false" >> "$GITHUB_OUTPUT"
+          fi
+  deploy:
+    needs: [build, newest]
     # Only a push deploys. A pull_request run has a refs/pull/... ref and a
     # merge_group run has a refs/heads/gh-readonly-queue/... ref, so neither
     # matched the ref checks before, but the event check says so out loud:
     # a merge queue's temporary branch must never deploy. The deploy happens
     # on the push to main that the queue makes when an entry lands.
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/test_deploy_') || startsWith(github.ref, 'refs/heads/test-deploy-'))
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/test_deploy_') || startsWith(github.ref, 'refs/heads/test-deploy-')) && needs.newest.outputs.still_newest == 'true'
     name: Deploy
     concurrency: production
     uses: ./.github/workflows/deploy.yml
